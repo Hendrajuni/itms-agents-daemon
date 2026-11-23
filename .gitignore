@@ -4,7 +4,7 @@
 cargo-timing.html
 
 # Local configuration & secrets (keep templates/examples tracked)
-config/agent.toml
+**/agent.toml
 *.env
 *.env.local
 
