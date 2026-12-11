@@ -1,0 +1,717 @@
+use crate::config::ServerConfig;
+use crate::updater::{compute_file_sha256, resolve_download_url};
+use reqwest::header::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const RUSTDESK_EXE_PATH: &str = r"C:\Program Files\RustDesk\rustdesk.exe";
+const RUSTDESK_SERVICE_NAME: &str = "RustDesk";
+const RUSTDESK_CONFIG_DIR: &str =
+    r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustDeskStatusInfo {
+    pub rustdesk_id: Option<String>,
+    /// Salah satu dari: `"running"`, `"stopped"`, `"not_installed"`
+    pub rustdesk_status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RustDeskServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub id_server: String,
+    #[serde(default)]
+    pub relay_server: String,
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub default_policy: String,
+    #[serde(default)]
+    pub remote_policy: String,
+    #[serde(default)]
+    pub installer_download_url: String,
+    #[serde(default)]
+    pub installer_sha256: String,
+}
+
+/// Menentukan apakah host sudah memiliki suffix `:port` (termasuk IPv6 `[::1]:21116`).
+fn has_explicit_port(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        rest.contains("]:")
+    } else {
+        host.matches(':').count() == 1
+    }
+}
+
+/// Memformat `rendezvous_server` menjadi `<id_server>:21116` jika port belum dispesifikasikan.
+fn format_rendezvous_server(id_server: &str) -> String {
+    let trimmed = id_server.trim();
+    if has_explicit_port(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("{}:21116", trimmed)
+    }
+}
+
+/// Mengecek status Windows Service `RustDesk` via `sc.exe query RustDesk`.
+/// Mengembalikan `None` jika service tidak terdaftar (Error 1060).
+fn query_rustdesk_service_state() -> Option<String> {
+    let output = Command::new("sc.exe")
+        .args(["query", RUSTDESK_SERVICE_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || stdout.contains("1060") {
+        return None;
+    }
+
+    if stdout.contains("RUNNING") {
+        Some("running".to_string())
+    } else {
+        Some("stopped".to_string())
+    }
+}
+
+/// Parsing `id = '...'` dari konten file `RustDesk.toml`.
+pub fn parse_rustdesk_id_from_toml(content: &str) -> Option<String> {
+    let table: toml::Table = content.parse().ok()?;
+    let id = table.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Fallback: mengeksekusi `rustdesk.exe --get-id` dengan timeout singkat (3 detik).
+fn fetch_rustdesk_id_via_cli(exe_path: &Path) -> Option<String> {
+    let mut child = Command::new(exe_path)
+        .arg("--get-id")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait_with_output().ok()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        return Some(trimmed.to_string());
+                    }
+                }
+                return None;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    debug!("Timeout saat menjalankan rustdesk.exe --get-id");
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Discovery status instalasi, status Windows Service, dan RustDesk ID di endpoint.
+pub fn collect_rustdesk_status() -> RustDeskStatusInfo {
+    let exe_path = Path::new(RUSTDESK_EXE_PATH);
+    let exe_exists = exe_path.exists();
+    let service_state = query_rustdesk_service_state();
+
+    if !exe_exists && service_state.is_none() {
+        return RustDeskStatusInfo {
+            rustdesk_id: None,
+            rustdesk_status: "not_installed".to_string(),
+        };
+    }
+
+    let rustdesk_status = service_state.unwrap_or_else(|| "stopped".to_string());
+
+    // Prioritas 1: baca dari RustDesk.toml milik LocalService (cepat & aman di Session 0)
+    let toml_path = PathBuf::from(RUSTDESK_CONFIG_DIR).join("RustDesk.toml");
+    let mut rustdesk_id = fs::read_to_string(&toml_path)
+        .ok()
+        .and_then(|content| parse_rustdesk_id_from_toml(&content));
+
+    // Fallback: jalankan rustdesk.exe --get-id jika ID belum ditemukan di TOML
+    if rustdesk_id.is_none() && exe_exists {
+        rustdesk_id = fetch_rustdesk_id_via_cli(exe_path);
+    }
+
+    RustDeskStatusInfo {
+        rustdesk_id,
+        rustdesk_status,
+    }
+}
+
+/// Helper untuk mengupdate satu key string di `toml::Table`, mengembalikan `true` jika berubah.
+fn set_string_if_changed(table: &mut toml::Table, key: &str, desired: &str) -> bool {
+    match table.get(key).and_then(|v| v.as_str()) {
+        Some(current) if current == desired => false,
+        _ => {
+            table.insert(key.to_string(), toml::Value::String(desired.to_string()));
+            true
+        }
+    }
+}
+
+/// Menentukan policy efektif (`remote_policy` prioritas, fallback `default_policy`, default `"attended"`).
+fn effective_policy(cfg: &RustDeskServerConfig) -> String {
+    let rp = cfg.remote_policy.trim();
+    if !rp.is_empty() {
+        return rp.to_lowercase();
+    }
+    let dp = cfg.default_policy.trim();
+    if !dp.is_empty() {
+        return dp.to_lowercase();
+    }
+    "attended".to_string()
+}
+
+/// Membandingkan dan menyelaraskan konten `RustDesk2.toml` secara idempotent.
+/// - Mempertahankan field existing (`nat_type`, `serial`, `local-ip-addr`, dll.).
+/// - Mengembalikan `Ok(None)` jika seluruh nilai target sudah sama (anti-restart-loop).
+/// - Mengembalikan `Ok(Some(new_toml_string))` jika ada perubahan nilai.
+pub fn reconcile_rustdesk2_toml(
+    existing_content: &str,
+    cfg: &RustDeskServerConfig,
+) -> Result<Option<String>, String> {
+    let mut root: toml::Table = if existing_content.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        existing_content
+            .parse::<toml::Table>()
+            .map_err(|e| format!("Gagal memparsing RustDesk2.toml existing: {}", e))?
+    };
+
+    let id_server = cfg.id_server.trim();
+    let relay_server = if cfg.relay_server.trim().is_empty() {
+        id_server
+    } else {
+        cfg.relay_server.trim()
+    };
+    let public_key = cfg.public_key.trim();
+    let rendezvous_server = format_rendezvous_server(id_server);
+    let policy = effective_policy(cfg);
+
+    let mut changed = false;
+
+    if set_string_if_changed(&mut root, "rendezvous_server", &rendezvous_server) {
+        changed = true;
+    }
+
+    // Pastikan tabel [options] ada tanpa menimpa key existing lainnya
+    if !matches!(root.get("options"), Some(toml::Value::Table(_))) {
+        root.insert("options".to_string(), toml::Value::Table(toml::Table::new()));
+        changed = true;
+    }
+
+    if let Some(toml::Value::Table(options)) = root.get_mut("options") {
+        if set_string_if_changed(options, "custom-rendezvous-server", id_server) {
+            changed = true;
+        }
+        if set_string_if_changed(options, "relay-server", relay_server) {
+            changed = true;
+        }
+        if set_string_if_changed(options, "key", public_key) {
+            changed = true;
+        }
+
+        match policy.as_str() {
+            "attended" => {
+                if set_string_if_changed(options, "approve-mode", "click") {
+                    changed = true;
+                }
+                if set_string_if_changed(options, "verification-method", "use-temporary-password") {
+                    changed = true;
+                }
+            }
+            "unattended" => {
+                if options.remove("approve-mode").is_some() {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+
+    let serialized = toml::to_string_pretty(&root)
+        .map_err(|e| format!("Gagal serialisasi RustDesk2.toml: {}", e))?;
+    Ok(Some(serialized))
+}
+
+fn stop_rustdesk_service() {
+    let _ = Command::new("sc.exe")
+        .args(["stop", RUSTDESK_SERVICE_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    // Tunggu hingga service benar-benar berhenti (maksimal 5 detik)
+    for _ in 0..10 {
+        if query_rustdesk_service_state().as_deref() != Some("running") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn start_rustdesk_service() {
+    let _ = Command::new("sc.exe")
+        .args(["start", RUSTDESK_SERVICE_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+/// Menerapkan konfigurasi & policy RustDesk dari respons heartbeat ITMS Pro secara idempotent.
+/// Mengembalikan `true` jika ada perubahan config atau state service yang dilakukan.
+pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
+    if !cfg.enabled || cfg.id_server.trim().is_empty() {
+        return false;
+    }
+
+    let status = collect_rustdesk_status();
+    if status.rustdesk_status == "not_installed" {
+        debug!("RustDesk belum terpasang di endpoint; melewati auto-inject config.");
+        return false;
+    }
+
+    let policy = effective_policy(cfg);
+
+    // Kebijakan disabled: hentikan service jika sedang berjalan
+    if policy == "disabled" {
+        if status.rustdesk_status == "running" {
+            info!("Remote Support policy='disabled': menghentikan Windows Service RustDesk.");
+            stop_rustdesk_service();
+            return true;
+        }
+        return false;
+    }
+
+    if policy != "attended" && policy != "unattended" {
+        warn!("Remote Support policy tidak dikenal '{}'; melewati konfigurasi.", policy);
+        return false;
+    }
+
+    let config_dir = PathBuf::from(RUSTDESK_CONFIG_DIR);
+    let config_path = config_dir.join("RustDesk2.toml");
+
+    let existing_content = fs::read_to_string(&config_path).unwrap_or_default();
+
+    match reconcile_rustdesk2_toml(&existing_content, cfg) {
+        Ok(Some(new_content)) => {
+            if let Err(e) = fs::create_dir_all(&config_dir) {
+                warn!("Gagal membuat direktori config RustDesk: {}", e);
+                return false;
+            }
+            if let Err(e) = fs::write(&config_path, new_content) {
+                warn!("Gagal menulis RustDesk2.toml: {}", e);
+                return false;
+            }
+            info!(
+                "Konfigurasi RustDesk2.toml diperbarui (server={}, policy={}). Merestart service RustDesk...",
+                cfg.id_server.trim(),
+                policy
+            );
+            stop_rustdesk_service();
+            start_rustdesk_service();
+            true
+        }
+        Ok(None) => {
+            // Config sudah identik; hanya start service jika sebelumnya stopped (misal baru diaktifkan dari disabled)
+            if status.rustdesk_status == "stopped" {
+                info!(
+                    "Konfigurasi RustDesk sudah sinkron (policy={}), menyalakan service RustDesk yang sedang berhenti.",
+                    policy
+                );
+                start_rustdesk_service();
+                return true;
+            }
+            false
+        }
+        Err(e) => {
+            warn!("Melewati pembaruan RustDesk2.toml karena error parsing: {}", e);
+            false
+        }
+    }
+}
+
+/// Memvalidasi string SHA-256 (harus tepat 64 karakter hex) dan menormalisasi ke lowercase.
+pub fn validate_sha256_hex(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_lowercase();
+    if normalized.len() == 64 && normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Menentukan path temporary installer RustDesk di `%PROGRAMDATA%\ITMS\tmp\rustdesk-installer.exe`.
+fn rustdesk_installer_temp_path() -> PathBuf {
+    let program_data =
+        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    PathBuf::from(program_data)
+        .join("ITMS")
+        .join("tmp")
+        .join("rustdesk-installer.exe")
+}
+
+/// Menjalankan `rustdesk-installer.exe --silent-install` dengan timeout ~120 detik.
+fn run_silent_installer_blocking(installer_path: &Path) -> Result<(), String> {
+    let mut child = Command::new(installer_path)
+        .arg("--silent-install")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Gagal mengeksekusi rustdesk-installer.exe: {}", e))?;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Silent install RustDesk selesai dengan exit code {:?}",
+                    status.code()
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Timeout (120 detik) saat menjalankan silent install RustDesk".to_string());
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(format!("Error menunggu proses installer RustDesk: {}", e)),
+        }
+    }
+}
+
+/// Fase 2A: Controlled Silent Install RustDesk (`INSTALL_RUSTDESK`).
+/// - Jika sudah terpasang, langsung menerapkan `apply_rustdesk_config`.
+/// - Mengunduh installer via HTTPS (support path relatif + auth headers), verifikasi SHA-256 100%,
+///   menjalankan `--silent-install`, membersihkan file temp, lalu menerapkan config & policy.
+pub async fn install_rustdesk_silent(
+    server_cfg: ServerConfig,
+    machine_uuid: String,
+    cfg: RustDeskServerConfig,
+) -> Result<(), String> {
+    // 1. Cek ulang apakah RustDesk sudah terpasang
+    if Path::new(RUSTDESK_EXE_PATH).exists() {
+        info!("RustDesk sudah terpasang di endpoint; langsung menerapkan konfigurasi & policy...");
+        let cfg_clone = cfg.clone();
+        let _ = tokio::task::spawn_blocking(move || apply_rustdesk_config(&cfg_clone)).await;
+        return Ok(());
+    }
+
+    // 2. Validasi URL download & SHA-256
+    let raw_url = cfg.installer_download_url.trim();
+    if raw_url.is_empty() {
+        return Err("installer_download_url kosong pada rustdesk_config".to_string());
+    }
+    let expected_sha = validate_sha256_hex(&cfg.installer_sha256)
+        .ok_or_else(|| "installer_sha256 tidak valid (harus 64 karakter hex)".to_string())?;
+
+    let full_dl_url = resolve_download_url(&server_cfg.url, raw_url);
+    info!(
+        "Memulai Controlled Silent Install RustDesk. Mengunduh installer dari {}...",
+        full_dl_url
+    );
+
+    // 3. Unduh installer ke %PROGRAMDATA%\ITMS\tmp\rustdesk-installer.exe (timeout 180s)
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("Gagal membangun HTTP client: {}", e))?;
+
+    let mut headers = HeaderMap::new();
+    if let Ok(key_val) = HeaderValue::from_str(&server_cfg.agent_key) {
+        headers.insert("X-ITMS-Agent-Key", key_val.clone());
+        headers.insert("X-ITMS-Agent-Token", key_val);
+    }
+    if let Ok(uuid_val) = HeaderValue::from_str(&machine_uuid) {
+        headers.insert("X-Machine-UUID", uuid_val);
+    }
+
+    let res = client
+        .get(&full_dl_url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengunduh installer RustDesk: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!(
+            "Download installer RustDesk gagal: HTTP {}",
+            res.status()
+        ));
+    }
+
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| format!("Gagal membaca body installer RustDesk: {}", e))?;
+
+    let installer_path = rustdesk_installer_temp_path();
+    if let Some(parent) = installer_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder tmp installer: {}", e))?;
+    }
+
+    {
+        let mut out = File::create(&installer_path)
+            .map_err(|e| format!("Gagal membuat file temp installer: {}", e))?;
+        out.write_all(&bytes)
+            .map_err(|e| format!("Gagal menulis file temp installer: {}", e))?;
+        out.sync_all()
+            .map_err(|e| format!("Gagal sync file temp installer: {}", e))?;
+    }
+
+    // 4. Verifikasi SHA-256 100%
+    let actual_sha = compute_file_sha256(&installer_path).map_err(|e| {
+        let _ = fs::remove_file(&installer_path);
+        format!("Gagal menghitung SHA-256 installer RustDesk: {}", e)
+    })?;
+
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(&installer_path);
+        error!(
+            "INSTALL_RUSTDESK ABORT: SHA-256 tidak cocok! Expected={}, Actual={}",
+            expected_sha, actual_sha
+        );
+        return Err("SHA-256 installer RustDesk mismatch".to_string());
+    }
+    info!(
+        "SHA-256 installer RustDesk terverifikasi cocok ({}). Menjalankan --silent-install...",
+        &actual_sha[..12]
+    );
+
+    // 5. Eksekusi silent install (timeout 120s) dan selalu bersihkan file temp
+    let path_for_exec = installer_path.clone();
+    let install_result =
+        tokio::task::spawn_blocking(move || run_silent_installer_blocking(&path_for_exec))
+            .await
+            .map_err(|e| format!("Task silent install panic/join error: {}", e))?;
+
+    let _ = fs::remove_file(&installer_path);
+    install_result?;
+
+    info!("Silent install RustDesk selesai. Menunggu 5 detik agar Windows Service RustDesk terbentuk...");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // 6. Auto-inject RustDesk2.toml & terapkan policy
+    let cfg_apply = cfg.clone();
+    let _ = tokio::task::spawn_blocking(move || apply_rustdesk_config(&cfg_apply)).await;
+    info!("Instalasi & auto-konfigurasi RustDesk selesai. ID akan dilaporkan pada heartbeat berikutnya.");
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg(policy: &str) -> RustDeskServerConfig {
+        RustDeskServerConfig {
+            enabled: true,
+            id_server: "remote.example.test".to_string(),
+            relay_server: "relay.example.test".to_string(),
+            public_key: "TEST_PUBLIC_KEY_BASE64==".to_string(),
+            default_policy: "attended".to_string(),
+            remote_policy: policy.to_string(),
+            installer_download_url: String::new(),
+            installer_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_parse_rustdesk_id_from_toml() {
+        let toml_content = r#"
+id = '123456789'
+enc_id = 'abcdef'
+"#;
+        assert_eq!(
+            parse_rustdesk_id_from_toml(toml_content),
+            Some("123456789".to_string())
+        );
+
+        let empty_id = "id = ''\n";
+        assert_eq!(parse_rustdesk_id_from_toml(empty_id), None);
+    }
+
+    #[test]
+    fn test_reconcile_preserves_existing_fields_and_is_idempotent_attended() {
+        let existing = r#"
+nat_type = 1
+serial = 42
+local-ip-addr = '192.168.1.50'
+
+[options]
+custom-existing-opt = 'keep-me'
+"#;
+        let cfg = sample_cfg("attended");
+
+        // Pass 1: harus menghasilkan konten baru
+        let updated = reconcile_rustdesk2_toml(existing, &cfg)
+            .expect("reconcile harus sukses")
+            .expect("pass pertama harus mendeteksi perubahan");
+
+        let parsed: toml::Table = updated.parse().expect("output harus valid TOML");
+        assert_eq!(
+            parsed.get("rendezvous_server").and_then(|v| v.as_str()),
+            Some("remote.example.test:21116")
+        );
+        assert_eq!(parsed.get("nat_type").and_then(|v| v.as_integer()), Some(1));
+        assert_eq!(parsed.get("serial").and_then(|v| v.as_integer()), Some(42));
+        assert_eq!(
+            parsed.get("local-ip-addr").and_then(|v| v.as_str()),
+            Some("192.168.1.50")
+        );
+
+        let opts = parsed
+            .get("options")
+            .and_then(|v| v.as_table())
+            .expect("[options] harus ada");
+        assert_eq!(
+            opts.get("custom-existing-opt").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+        assert_eq!(
+            opts.get("custom-rendezvous-server").and_then(|v| v.as_str()),
+            Some("remote.example.test")
+        );
+        assert_eq!(
+            opts.get("relay-server").and_then(|v| v.as_str()),
+            Some("relay.example.test")
+        );
+        assert_eq!(
+            opts.get("key").and_then(|v| v.as_str()),
+            Some("TEST_PUBLIC_KEY_BASE64==")
+        );
+        assert_eq!(
+            opts.get("approve-mode").and_then(|v| v.as_str()),
+            Some("click")
+        );
+        assert_eq!(
+            opts.get("verification-method").and_then(|v| v.as_str()),
+            Some("use-temporary-password")
+        );
+
+        // Pass 2 (Idempotency): tidak boleh ada perubahan lagi
+        let second_pass = reconcile_rustdesk2_toml(&updated, &cfg)
+            .expect("reconcile pass kedua harus sukses");
+        assert!(
+            second_pass.is_none(),
+            "Config identik tidak boleh memicu penulisan ulang / restart service!"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_unattended_removes_approve_mode_and_fallback_relay() {
+        let existing = r#"
+rendezvous_server = 'remote.example.test:21116'
+
+[options]
+custom-rendezvous-server = 'remote.example.test'
+relay-server = 'remote.example.test'
+key = 'TEST_PUBLIC_KEY_BASE64=='
+approve-mode = 'click'
+"#;
+        let mut cfg = sample_cfg("unattended");
+        cfg.relay_server = String::new(); // uji fallback relay_server -> id_server
+
+        let updated = reconcile_rustdesk2_toml(existing, &cfg)
+            .expect("reconcile harus sukses")
+            .expect("penghapusan approve-mode harus dianggap perubahan");
+
+        let parsed: toml::Table = updated.parse().unwrap();
+        let opts = parsed.get("options").unwrap().as_table().unwrap();
+        assert!(opts.get("approve-mode").is_none());
+        assert_eq!(
+            opts.get("relay-server").and_then(|v| v.as_str()),
+            Some("remote.example.test")
+        );
+
+        // Idempotent pada pass kedua
+        let second_pass = reconcile_rustdesk2_toml(&updated, &cfg).unwrap();
+        assert!(second_pass.is_none());
+    }
+
+    #[test]
+    fn test_custom_port_in_id_server_is_preserved() {
+        let mut cfg = sample_cfg("attended");
+        cfg.id_server = "remote.example.test:21200".to_string();
+
+        let updated = reconcile_rustdesk2_toml("", &cfg)
+            .unwrap()
+            .expect("harus menghasilkan config baru");
+        let parsed: toml::Table = updated.parse().unwrap();
+        assert_eq!(
+            parsed.get("rendezvous_server").and_then(|v| v.as_str()),
+            Some("remote.example.test:21200")
+        );
+    }
+
+    #[test]
+    fn test_installer_url_resolution_relative_and_absolute() {
+        let server_url = "https://itms.example.test/network/api/telemetry/push/";
+        assert_eq!(
+            resolve_download_url(server_url, "/network/api/remote-support/rustdesk-installer/"),
+            "https://itms.example.test/network/api/remote-support/rustdesk-installer/"
+        );
+        assert_eq!(
+            resolve_download_url(server_url, "https://cdn.example.test/rustdesk-setup.exe"),
+            "https://cdn.example.test/rustdesk-setup.exe"
+        );
+    }
+
+    #[test]
+    fn test_validate_sha256_hex_and_file_verification() {
+        let valid_upper = "327F60F9985699343BC311AECA4A9F09BC74E20480B6F2A1C83AD7CF741A746A";
+        assert_eq!(
+            validate_sha256_hex(valid_upper),
+            Some(valid_upper.to_lowercase())
+        );
+        assert_eq!(validate_sha256_hex("too-short"), None);
+        assert_eq!(
+            validate_sha256_hex(
+                "ZZZZ60F9985699343BC311AECA4A9F09BC74E20480B6F2A1C83AD7CF741A746A"
+            ),
+            None
+        );
+
+        let tmp = std::env::temp_dir().join("itms_rustdesk_sha_test.bin");
+        fs::write(&tmp, b"rustdesk-installer-test-payload").unwrap();
+        let computed = compute_file_sha256(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(validate_sha256_hex(&computed), Some(computed));
+    }
+}

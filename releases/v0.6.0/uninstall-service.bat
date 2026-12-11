@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo ==============================================================
-echo   ITMS Endpoint Agent Daemon v0.2.0 - Service Uninstaller
+echo   ITMS Endpoint Agent Daemon v0.6.0 - Service Uninstaller
 echo ==============================================================
 echo.
 

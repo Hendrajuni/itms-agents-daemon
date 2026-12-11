@@ -1,6 +1,7 @@
 use crate::classifier::is_ignored_network_process_or_domain;
 use crate::config::{DeviceConfig, ServerConfig};
 use crate::hardware::{HardwareCollector, SystemMetrics};
+use crate::remote_support::{self, RustDeskServerConfig};
 use crate::software::{InstalledApp, SoftwareScanner};
 use crate::spec::{DeviceSpec, SpecCollector};
 use crate::storage::TelemetryStorage;
@@ -50,6 +51,10 @@ pub struct TelemetryPayload {
     pub activities: Vec<TelemetryActivityItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub browser_visits: Vec<BrowserVisitPayloadItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rustdesk_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rustdesk_status: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +79,10 @@ pub struct ServerPushResponse {
     pub status: String,
     #[serde(default)]
     pub command: Option<String>,
+    #[serde(default)]
+    pub remote_command: Option<String>,
+    #[serde(default)]
+    pub rustdesk_config: Option<RustDeskServerConfig>,
 }
 
 pub struct TelemetryFlusher {
@@ -83,6 +92,7 @@ pub struct TelemetryFlusher {
     client: reqwest::Client,
     last_inventory_sync: Arc<Mutex<Option<Instant>>>,
     force_full_sync: Arc<AtomicBool>,
+    rustdesk_installing: Arc<AtomicBool>,
 }
 
 impl TelemetryFlusher {
@@ -100,6 +110,7 @@ impl TelemetryFlusher {
             client,
             last_inventory_sync: Arc::new(Mutex::new(None)),
             force_full_sync: Arc::new(AtomicBool::new(false)),
+            rustdesk_installing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -197,6 +208,8 @@ impl TelemetryFlusher {
             (None, None)
         };
 
+        let rd_status = remote_support::collect_rustdesk_status();
+
         let payload = TelemetryPayload {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             machine_uuid: identity.machine_uuid.clone(),
@@ -210,6 +223,8 @@ impl TelemetryFlusher {
             installed_apps,
             activities,
             browser_visits,
+            rustdesk_id: rd_status.rustdesk_id,
+            rustdesk_status: Some(rd_status.rustdesk_status),
         };
 
         let mut headers = HeaderMap::new();
@@ -240,11 +255,41 @@ impl TelemetryFlusher {
             let status_code = res.status().as_u16();
             let resp_text = res.text().await.unwrap_or_default();
 
-            // Two-Way Command Queue: Periksa instruksi dari server ITMS
+            // Two-Way Command Queue & Remote Support Config Sync
             if let Ok(server_resp) = serde_json::from_str::<ServerPushResponse>(&resp_text) {
                 if server_resp.command.as_deref() == Some("TRIGGER_FULL_SCAN") {
                     info!("⚡ Menerima perintah TRIGGER_FULL_SCAN dari server ITMS! Menjadwalkan full audit scan...");
                     self.force_full_sync.store(true, Ordering::SeqCst);
+                }
+
+                if server_resp.remote_command.as_deref() == Some("INSTALL_RUSTDESK") {
+                    if let Some(rd_cfg) = server_resp.rustdesk_config.clone() {
+                        if self
+                            .rustdesk_installing
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            info!("⚡ Menerima perintah INSTALL_RUSTDESK dari server ITMS! Memulai instalasi di background...");
+                            let install_flag = self.rustdesk_installing.clone();
+                            let srv_cfg = self.server_cfg.clone();
+                            let uuid_str = identity.machine_uuid.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) =
+                                    remote_support::install_rustdesk_silent(srv_cfg, uuid_str, rd_cfg)
+                                        .await
+                                {
+                                    error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
+                                }
+                                install_flag.store(false, Ordering::SeqCst);
+                            });
+                        } else {
+                            info!("Perintah INSTALL_RUSTDESK diabaikan karena proses instalasi sedang berjalan.");
+                        }
+                    } else {
+                        warn!("Menerima INSTALL_RUSTDESK tetapi rustdesk_config tidak tersedia di respons server.");
+                    }
+                } else if let Some(rd_cfg) = server_resp.rustdesk_config {
+                    remote_support::apply_rustdesk_config(&rd_cfg);
                 }
             }
 
@@ -372,6 +417,33 @@ mod tests {
         let parsed2: ServerPushResponse = serde_json::from_str(json_without_cmd).unwrap();
         assert_eq!(parsed2.status, "success");
         assert_eq!(parsed2.command, None);
+        assert!(parsed2.rustdesk_config.is_none());
+
+        let json_with_rd = r#"{
+            "status": "success",
+            "command": null,
+            "remote_command": "INSTALL_RUSTDESK",
+            "rustdesk_config": {
+                "enabled": true,
+                "id_server": "remote.client.test",
+                "relay_server": "remote.client.test",
+                "public_key": "PUBKEY123==",
+                "default_policy": "attended",
+                "remote_policy": "attended",
+                "installer_download_url": "/network/api/remote-support/rustdesk-installer/",
+                "installer_sha256": "327f60f9985699343bc311aeca4a9f09bc74e20480b6f2a1c83ad7cf741a746a"
+            }
+        }"#;
+        let parsed3: ServerPushResponse = serde_json::from_str(json_with_rd).unwrap();
+        assert_eq!(parsed3.remote_command.as_deref(), Some("INSTALL_RUSTDESK"));
+        let rd = parsed3.rustdesk_config.expect("rustdesk_config harus ter-parse");
+        assert!(rd.enabled);
+        assert_eq!(rd.id_server, "remote.client.test");
+        assert_eq!(rd.remote_policy, "attended");
+        assert_eq!(
+            rd.installer_download_url,
+            "/network/api/remote-support/rustdesk-installer/"
+        );
     }
 
     #[test]

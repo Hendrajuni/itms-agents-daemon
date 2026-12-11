@@ -2,14 +2,23 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.4.0-brightgreen.svg)](releases/v0.4.0/)
+[![Release Version](https://img.shields.io/badge/release-v0.6.0-brightgreen.svg)](releases/v0.6.0/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, dan audit inventaris software secara 100% presisi (*ground truth*), serta mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
+**ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, serta orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*) secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
 
 ---
 
 ## 🌟 Fitur Utama
+
+* **📥 Controlled Silent Install RustDesk (`INSTALL_RUSTDESK`) (v0.6.0):** Modul `remote_support` kini mendukung perintah jarak jauh `remote_command = "INSTALL_RUSTDESK"` dari respons heartbeat ITMS-Pro:
+  * **Anti-Double-Install Guard:** Berjalan asinkron di background task (`tokio::spawn`) dengan proteksi `AtomicBool` agar tidak terjadi instalasi ganda.
+  * **Unduh Aman & Verifikasi SHA-256 100%:** Mendukung `installer_download_url` relatif/absolut dengan header autentikasi (`X-ITMS-Agent-Key`, `X-ITMS-Agent-Token`, `X-Machine-UUID`), menyimpan ke `%PROGRAMDATA%\ITMS\tmp\rustdesk-installer.exe`, dan langsung abort + hapus file jika hash SHA-256 tidak cocok.
+  * **Zero-Touch Provisioning:** Menjalankan `--silent-install`, membersihkan file sementara, lalu otomatis menerapkan `RustDesk2.toml` (`id_server`, `relay_server`, `public_key`, `remote_policy`) sehingga `rustdesk_id` dan status `"running"` langsung terlaporkan di heartbeat berikutnya.
+* **🖥️ Remote Support (RustDesk) Discovery & Idempotent Auto-Config (v0.5.0):** Modul `remote_support` untuk orkestrasi RustDesk Self-Hosted secara dinamis (*zero-hardcode*, 100% multi-client dari respons heartbeat ITMS-Pro):
+  * **Discovery Otomatis:** Mendeteksi status instalasi & Windows Service `RustDesk` (`running` / `stopped` / `not_installed`) serta membaca `RustDesk ID` dari `RustDesk.toml` (prioritas Session 0) dengan fallback `rustdesk.exe --get-id`.
+  * **Auto-Inject Config & Policy Enforcement:** Menyelaraskan `RustDesk2.toml` (`rendezvous_server`, `custom-rendezvous-server`, `relay-server`, `key`) sambil mempertahankan seluruh field existing, serta menegakkan kebijakan `attended`, `unattended`, dan `disabled` (menghentikan service).
+  * **Idempotent & Anti-Restart-Loop:** Hanya menulis ulang `RustDesk2.toml` dan merestart service `RustDesk` jika nilai konfigurasi benar-benar berubah.
 
 * **🌐 Real Browser History Scanner (v0.4.0):** Modul `browser_history` yang secara periodik (tiap 2 menit) membaca database SQLite `History` milik **Google Chrome** & **Microsoft Edge** pada seluruh profil `C:\Users\*` (`Default` & `Profile *`) menggunakan *safe read-only temp copy* (tanpa mengunci browser yang sedang terbuka) dan *incremental watermark* lokal. Mengirimkan data kunjungan bersih (`browser_visits`: domain, judul halaman, nama browser, jumlah kunjungan, dan jam akses) ke ITMS-Pro.
 * **🔒 Enterprise Browser Policy Enforcer (v0.4.0):** Modul `browser_policy` yang secara otomatis menerapkan Windows Enterprise Registry Policy (`HKLM`) untuk Chrome & Edge: menonaktifkan **DNS-over-HTTPS (`DnsOverHttpsMode = "off"`)** agar seluruh DNS lookup melewati Windows DNS Client, serta menonaktifkan mode **Incognito / InPrivate**.
@@ -42,7 +51,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.4.0/`](releases/v0.4.0/) / [`releases/latest/`](releases/latest/).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.0/`](releases/v0.6.0/) / [`releases/latest/`](releases/latest/).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -107,8 +116,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.4.0/                 # Arsip rilis v0.4.0 (ZIP, EXE, batch scripts, checksum)
-│   └── latest/                 # Salinan rilis terbaru (v0.4.0)
+│   ├── v0.6.0/                 # Arsip rilis v0.6.0 (ZIP, EXE, batch scripts, checksum)
+│   └── latest/                 # Salinan rilis terbaru (v0.6.0)
 ├── src/                        # Kode sumber Rust
 │   ├── browser_history.rs      # Safe Chrome/Edge SQLite History scanner & watermark
 │   ├── browser_policy.rs       # HKLM Enterprise Browser Policy enforcer (DoH=off, no Incognito)
@@ -116,10 +125,11 @@ itms-agents-daemon/
 │   ├── config.rs               # TOML configuration loader, policy & updater settings
 │   ├── dns_etw.rs              # Event Tracing for Windows DNS sniffer
 │   ├── eventlog_watcher.rs     # Windows EventLog push-subscriber (Security & System)
-│   ├── flusher.rs              # HTTP batch flusher (activities, browser_visits & event logs)
+│   ├── flusher.rs              # HTTP batch flusher (activities, browser_visits, event logs & RustDesk sync)
 │   ├── hardware.rs             # Endpoint identity (IP Helper API MAC & UUID) & system metrics
 │   ├── main.rs                 # CLI entry point & worker coordinator
 │   ├── net_etw.rs              # Kernel TCPIP event stream accounting (ETW)
+│   ├── remote_support.rs       # RustDesk discovery, idempotent RustDesk2.toml auto-inject & policy enforcer
 │   ├── service.rs              # Windows Service Control Manager wrapper
 │   ├── software.rs             # Windows Registry software audit scanner
 │   ├── spec.rs                 # Hardware & OS specification extractor

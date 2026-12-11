@@ -7,6 +7,7 @@ pub mod eventlog_watcher;
 mod flusher;
 mod hardware;
 mod net_etw;
+mod remote_support;
 mod service;
 mod software;
 mod spec;
