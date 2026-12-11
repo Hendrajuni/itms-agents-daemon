@@ -63,19 +63,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "stop" => {
             service::stop_service()?;
         }
-        "service" => {
+        "service" | "--service" => {
             // Dipanggil langsung oleh Windows Service Control Manager (SCM)
             service::run_as_service()?;
         }
-        "watchdog-check" => {
+        "watchdog-check" | "--watchdog-check" => {
             // Dipanggil oleh Windows Scheduled Task ITMSAgentWatchdog (NT AUTHORITY\SYSTEM)
             hardening::run_watchdog_check();
         }
-        "emergency-unlock" => {
+        "emergency-unlock" | "--emergency-unlock" => {
             // Prosedur darurat offline (dijalankan via PsExec -s sebagai SYSTEM)
             hardening::run_emergency_unlock();
         }
-        "hash-password" => {
+        "hash-password" | "--hash-password" => {
             let password = if let Some(arg_pw) = args.get(2) {
                 arg_pw.clone()
             } else {
