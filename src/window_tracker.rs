@@ -6,6 +6,7 @@ use chrono::Utc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{debug, error, info};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{
@@ -49,7 +50,7 @@ impl WindowTracker {
     }
 
     /// Menjalankan loop pelacakan foreground window
-    pub async fn run(&self, stop_signal: Arc<AtomicBool>) {
+    pub async fn run(&self, stop_signal: Arc<AtomicBool>, stop_notify: Arc<Notify>) {
         info!(
             "Memulai Window Tracker loop (sampling: {}s, idle threshold: {}s)...",
             self.config.window_sampling_secs, self.config.idle_threshold_secs
@@ -59,7 +60,13 @@ impl WindowTracker {
         let sampling_duration = Duration::from_secs(self.config.window_sampling_secs);
 
         while !stop_signal.load(Ordering::Relaxed) {
-            tokio::time::sleep(sampling_duration).await;
+            tokio::select! {
+                _ = tokio::time::sleep(sampling_duration) => {}
+                _ = stop_notify.notified() => break,
+            }
+            if stop_signal.load(Ordering::Relaxed) {
+                break;
+            }
 
             // 1. Cek apakah user sedang idle (mouse & keyboard tidak bergerak)
             if self.is_user_idle() {

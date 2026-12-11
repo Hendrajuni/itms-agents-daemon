@@ -2,9 +2,11 @@ mod browser_history;
 mod browser_policy;
 mod classifier;
 mod config;
+mod control_ipc;
 mod dns_etw;
 pub mod eventlog_watcher;
 mod flusher;
+mod hardening;
 mod hardware;
 mod net_etw;
 mod remote_support;
@@ -30,9 +32,10 @@ use traffic::{DnsResolutionCache, TrafficAggregator};
 use updater::OtaUpdater;
 use window_tracker::WindowTracker;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -64,6 +67,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Dipanggil langsung oleh Windows Service Control Manager (SCM)
             service::run_as_service()?;
         }
+        "watchdog-check" => {
+            // Dipanggil oleh Windows Scheduled Task ITMSAgentWatchdog (NT AUTHORITY\SYSTEM)
+            hardening::run_watchdog_check();
+        }
+        "emergency-unlock" => {
+            // Prosedur darurat offline (dijalankan via PsExec -s sebagai SYSTEM)
+            hardening::run_emergency_unlock();
+        }
+        "hash-password" => {
+            let password = if let Some(arg_pw) = args.get(2) {
+                arg_pw.clone()
+            } else {
+                use std::io::Write;
+                print!("Masukkan password Admin IT baru: ");
+                let _ = std::io::stdout().flush();
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                input.trim().to_string()
+            };
+            if password.len() < 6 {
+                eprintln!("[ERROR] Password minimal 6 karakter.");
+                std::process::exit(1);
+            }
+            let hashed = hardening::hash_admin_password(&password);
+            println!("Salin baris berikut ke seksi [security] pada file agent.toml:\n");
+            println!("[security]");
+            println!("admin_password_hash = \"{}\"", hashed);
+        }
         "run" => {
             // Mode interaktif/console (debug)
             println!("======================================================");
@@ -72,16 +103,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("======================================================");
 
             let stop_signal = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(Notify::new());
+            let exit_code = Arc::new(AtomicU32::new(0));
             let stop_signal_ctrlc = stop_signal.clone();
+            let stop_notify_ctrlc = stop_notify.clone();
 
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     info!("Menerima Ctrl+C. Memulai proses graceful shutdown...");
                     stop_signal_ctrlc.store(true, Ordering::SeqCst);
+                    stop_notify_ctrlc.notify_waiters();
                 }
             });
 
-            run_daemon_loops(stop_signal).await;
+            run_daemon_loops(stop_signal, stop_notify, exit_code, true).await;
         }
         "--version" | "-v" => {
             println!("itms-agents-daemon v{}", env!("CARGO_PKG_VERSION"));
@@ -89,20 +124,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--help" | "-h" | _ => {
             println!("ITMS Endpoint Agent Daemon v{}", env!("CARGO_PKG_VERSION"));
             println!("Penggunaan:");
-            println!("  itms-agent run        Jalankan di foreground (interactive/debug)");
-            println!("  itms-agent install    Daftarkan sebagai Windows Service (Automatic)");
-            println!("  itms-agent uninstall  Hapus Windows Service");
-            println!("  itms-agent start      Mulai Windows Service");
-            println!("  itms-agent stop       Hentikan Windows Service");
-            println!("  itms-agent --version  Tampilkan versi aplikasi");
+            println!("  itms-agents-daemon run               Jalankan di foreground (interactive/debug)");
+            println!("  itms-agents-daemon install           Daftarkan sebagai Windows Service (Automatic)");
+            println!("  itms-agents-daemon uninstall         Hapus Windows Service");
+            println!("  itms-agents-daemon start             Mulai Windows Service");
+            println!("  itms-agents-daemon stop              Hentikan Windows Service");
+            println!("  itms-agents-daemon hash-password     Buat hash password Admin IT untuk agent.toml");
+            println!("  itms-agents-daemon watchdog-check    Self-healing check (dipanggil Task Scheduler)");
+            println!("  itms-agents-daemon emergency-unlock  Darurat buka SDDL lock (via PsExec -s)");
+            println!("  itms-agents-daemon --version         Tampilkan versi aplikasi");
         }
     }
 
     Ok(())
 }
 
-/// Menjalankan loop daemon utama (Window Tracker, DNS ETW, TCPIP Traffic Engine, dan HTTP Flusher)
-pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
+/// Menjalankan loop daemon utama (Window Tracker, DNS ETW, TCPIP Traffic Engine, EventLog, Flusher, Browser History, OTA Updater, dan Control IPC)
+pub async fn run_daemon_loops(
+    stop_signal: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    exit_code: Arc<AtomicU32>,
+    enable_control_ipc: bool,
+) {
     info!("=======================================================");
     info!("  ITMS Endpoint Agent Daemon v{}", env!("CARGO_PKG_VERSION"));
     info!("=======================================================");
@@ -136,6 +179,19 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         effective_hostname, effective_ip, effective_mac, identity.machine_uuid
     );
 
+    // 0. Jalankan Named Pipe Admin Control Server (\\.\pipe\ITMSAgentControl)
+    if enable_control_ipc {
+        let ipc_ctx = Arc::new(control_ipc::ControlIpcContext {
+            machine_uuid: identity.machine_uuid.clone(),
+            server_url: cfg.server.url.clone(),
+            stop_signal: stop_signal.clone(),
+            stop_notify: stop_notify.clone(),
+            exit_code: exit_code.clone(),
+            rate_limiter: std::sync::Mutex::new(control_ipc::AuthRateLimiter::default()),
+        });
+        control_ipc::spawn_control_ipc_server(ipc_ctx);
+    }
+
     // Inisialisasi In-Memory DNS Cache & Traffic Aggregator
     let dns_cache = DnsResolutionCache::new(10000, 1800); // 10.000 entri, TTL 30 menit
     let traffic_aggregator = TrafficAggregator::new();
@@ -149,8 +205,9 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         active_browser_domain.clone(),
     );
     let stop_tracker = stop_signal.clone();
+    let notify_tracker = stop_notify.clone();
     let tracker_handle = tokio::spawn(async move {
-        window_tracker.run(stop_tracker).await;
+        window_tracker.run(stop_tracker, notify_tracker).await;
     });
 
     // 2. Jalankan DNS ETW Sniffer (dengan feeding IP resolusi ke DNS Cache)
@@ -171,15 +228,19 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         net_consumer.run(stop_net).await;
     });
 
-    // 4. Background Traffic Drain & DNS Cache Pruner Loop (setiap 10 detik)
+    // 4. Background Traffic Drain & DNS Cache Pruner Loop (setiap 10 detik, bangun instan saat shutdown)
     let bg_aggregator = traffic_aggregator.clone();
     let bg_storage = storage.clone();
     let bg_dns_cache = dns_cache.clone();
     let stop_bg = stop_signal.clone();
+    let notify_bg = stop_notify.clone();
     let bg_handle = tokio::spawn(async move {
         let mut loop_count: u32 = 0;
         while !stop_bg.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = notify_bg.notified() => break,
+            }
             if stop_bg.load(Ordering::Relaxed) {
                 break;
             }
@@ -263,12 +324,19 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
     let flusher = TelemetryFlusher::new(cfg.server.clone(), cfg.device.clone(), storage.clone());
     let flusher_interval = Duration::from_secs(cfg.server.flusher_interval_secs);
     let stop_flusher = stop_signal.clone();
+    let notify_flusher = stop_notify.clone();
 
     let flusher_handle = tokio::spawn(async move {
         info!("Memulai HTTP Batch Flusher loop (interval: {:?})...", flusher_interval);
 
         // Pengiriman awal (Initial Sync) 2 detik setelah start untuk registrasi inventaris & pending logs
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = notify_flusher.notified() => {
+                info!("HTTP Batch Flusher loop dihentikan.");
+                return;
+            }
+        }
         if !stop_flusher.load(Ordering::Relaxed) {
             if let Err(e) = flusher.flush_once(&mut hardware).await {
                 warn!("Initial Telemetry & Inventory Sync tertunda (akan dicoba lagi pada siklus berikutnya): {}", e);
@@ -279,7 +347,10 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         }
 
         while !stop_flusher.load(Ordering::Relaxed) {
-            tokio::time::sleep(flusher_interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(flusher_interval) => {}
+                _ = notify_flusher.notified() => break,
+            }
             if stop_flusher.load(Ordering::Relaxed) {
                 break;
             }
@@ -301,11 +372,12 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         cfg.policy.browser_history_interval_secs,
     );
     let stop_browser = stop_signal.clone();
+    let notify_browser = stop_notify.clone();
     let browser_handle = tokio::spawn(async move {
-        browser_scanner.run(stop_browser).await;
+        browser_scanner.run(stop_browser, notify_browser).await;
     });
 
-    // 8. Jalankan OTA Auto-Updater (Zero-Brick SHA-256 + Atomic Swap)
+    // 8. Jalankan OTA Auto-Updater (Zero-Brick SHA-256 + Atomic Swap + Native SCM Recovery)
     let updater_enabled = cfg.updater.enabled;
     let updater_worker = OtaUpdater::new(
         cfg.server.clone(),
@@ -313,27 +385,43 @@ pub async fn run_daemon_loops(stop_signal: Arc<AtomicBool>) {
         cfg.updater.check_interval_secs,
     );
     let stop_updater = stop_signal.clone();
+    let notify_updater = stop_notify.clone();
+    let exit_code_updater = exit_code.clone();
     let updater_handle = tokio::spawn(async move {
         if updater_enabled {
-            updater_worker.run(stop_updater).await;
+            updater_worker
+                .run(stop_updater, notify_updater, exit_code_updater)
+                .await;
         }
     });
 
-    // Tunggu hingga sinyal stop aktif
+    // Tunggu hingga sinyal stop aktif secara instan via Notify
     while !stop_signal.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            _ = stop_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
     }
+    stop_notify.notify_waiters();
 
-    info!("Menunggu seluruh worker tasks selesai menyimpan data...");
-    let _ = tokio::join!(
-        tracker_handle,
-        dns_handle,
-        net_handle,
-        bg_handle,
-        eventlog_handle,
-        flusher_handle,
-        browser_handle,
-        updater_handle
-    );
+    info!("Menunggu seluruh worker tasks selesai menyimpan data (hard timeout 5 detik)...");
+    let join_fut = async {
+        let _ = tokio::join!(
+            tracker_handle,
+            dns_handle,
+            net_handle,
+            bg_handle,
+            eventlog_handle,
+            flusher_handle,
+            browser_handle,
+            updater_handle
+        );
+    };
+    if tokio::time::timeout(Duration::from_secs(5), join_fut)
+        .await
+        .is_err()
+    {
+        warn!("Graceful shutdown mencapai hard timeout 5 detik; melanjutkan terminasi bersih.");
+    }
     info!("ITMS Endpoint Agent Daemon sukses dimatikan.");
 }

@@ -13,6 +13,15 @@ pub struct AgentConfig {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub updater: UpdaterConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Hash password Admin IT untuk `itms-agent-control.exe` (format `sha256-iter$...` atau `sha256$...`)
+    #[serde(default)]
+    pub admin_password_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +167,7 @@ impl Default for AgentConfig {
             },
             policy: PolicyConfig::default(),
             updater: UpdaterConfig::default(),
+            security: SecurityConfig::default(),
         }
     }
 }

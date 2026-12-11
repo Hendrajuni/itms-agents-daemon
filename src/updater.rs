@@ -1,4 +1,5 @@
 use crate::config::ServerConfig;
+use crate::hardening;
 use crate::service::SERVICE_NAME;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -7,9 +8,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Deserialize)]
@@ -130,29 +132,34 @@ impl OtaUpdater {
         }
     }
 
-    pub async fn run(&self, stop_signal: Arc<AtomicBool>) {
+    pub async fn run(
+        &self,
+        stop_signal: Arc<AtomicBool>,
+        stop_notify: Arc<Notify>,
+        exit_code: Arc<AtomicU32>,
+    ) {
         info!(
             "OTA Auto-Updater aktif (versi saat ini: v{}, interval cek: {}s).",
             env!("CARGO_PKG_VERSION"),
             self.check_interval_secs
         );
 
-        // Tunggu 60 detik setelah startup sebelum cek OTA pertama kali
-        for _ in 0..60 {
-            if stop_signal.load(Ordering::Relaxed) {
+        // Tunggu 60 detik setelah startup sebelum cek OTA pertama kali (bangun instan saat shutdown)
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            _ = stop_notify.notified() => {
+                info!("OTA Auto-Updater dihentikan.");
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        loop {
-            if stop_signal.load(Ordering::Relaxed) {
-                break;
-            }
-
-            match self.check_and_apply_update(&stop_signal).await {
+        while !stop_signal.load(Ordering::Relaxed) {
+            match self
+                .check_and_apply_update(&stop_signal, &stop_notify, &exit_code)
+                .await
+            {
                 Ok(true) => {
-                    info!("OTA Update diterapkan! Menunggu restart service...");
+                    info!("OTA Update diterapkan! Memicu shutdown cepat untuk restart SCM Recovery...");
                     break;
                 }
                 Ok(false) => {
@@ -163,12 +170,12 @@ impl OtaUpdater {
                 }
             }
 
-            let mut waited = 0u64;
-            while waited < self.check_interval_secs && !stop_signal.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                waited += 1;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(self.check_interval_secs)) => {}
+                _ = stop_notify.notified() => break,
             }
         }
+        info!("OTA Auto-Updater dihentikan.");
     }
 
     fn build_headers(&self) -> HeaderMap {
@@ -184,10 +191,12 @@ impl OtaUpdater {
     }
 
     /// Mengecek manifest terbaru; jika ada versi lebih baru, unduh, verifikasi SHA-256, smoke test,
-    /// lakukan atomic rename swap, dan jadwalkan restart service bersih.
+    /// lakukan atomic rename swap, dan jadwalkan restart service bersih via Native SCM Recovery (ExitCode 42).
     async fn check_and_apply_update(
         &self,
         stop_signal: &Arc<AtomicBool>,
+        stop_notify: &Arc<Notify>,
+        exit_code: &Arc<AtomicU32>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let manifest_url = self.server_cfg.get_latest_release_url();
         let res = self
@@ -303,20 +312,21 @@ impl OtaUpdater {
         }
 
         info!(
-            "OTA Atomic Swap BERHASIL (v{} -> v{}). Menjadwalkan restart Windows Service {}...",
-            current_ver, latest_ver, SERVICE_NAME
+            "OTA Atomic Swap BERHASIL (v{} -> v{}). Memicu Native SCM Recovery (ExitCode={}) + detached fallback helper untuk {}...",
+            current_ver, latest_ver, hardening::OTA_RESTART_EXIT_CODE, SERVICE_NAME
         );
 
-        // 5. Jadwalkan restart service secara terpisah lalu picu graceful shutdown
-        let restart_cmd = format!(
-            "timeout /t 2 /nobreak >nul & sc stop {} >nul 2>&1 & timeout /t 3 /nobreak >nul & sc start {} >nul 2>&1",
-            SERVICE_NAME, SERVICE_NAME
-        );
-        let _ = Command::new("cmd.exe")
-            .args(["/C", &restart_cmd])
-            .spawn();
+        // 5. Dual-Layer OTA Restart Anti-Gagal (Zero `timeout /t`!):
+        //    - Primary: Pastikan sc failure + failureflag 1 aktif, lalu exit dengan ServiceSpecific(42)
+        //      agar Windows SCM secara native me-restart binary baru tepat 3 detik setelah berhenti penuh.
+        //    - Fallback: Detached polling helper (CREATE_NO_WINDOW | DETACHED_PROCESS) yang polling
+        //      `sc query` hingga STOPPED (maks 30s) lalu `sc start` dengan retry 3x.
+        let _ = hardening::configure_service_recovery();
+        hardening::spawn_detached_restart_helper();
 
+        exit_code.store(hardening::OTA_RESTART_EXIT_CODE, Ordering::SeqCst);
         stop_signal.store(true, Ordering::SeqCst);
+        stop_notify.notify_waiters();
         Ok(true)
     }
 }

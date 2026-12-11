@@ -49,4 +49,10 @@ enabled = true
 # Interval pengecekan versi terbaru ke server ITMS-Pro (detik)
 check_interval_secs = 3600
 
+[security]
+# Hash password Admin IT untuk aplikasi pendamping `itms-agent-control.exe` (TIDAK plaintext!)
+# Buat hash baru via: itms-agents-daemon.exe hash-password
+admin_password_hash = ""
+
+
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 /// Selisih detik antara epoch Windows/WebKit (1601-01-01) dan epoch Unix (1970-01-01)
@@ -162,25 +163,22 @@ impl BrowserHistoryScanner {
         }
     }
 
-    pub async fn run(&self, stop_signal: Arc<AtomicBool>) {
+    pub async fn run(&self, stop_signal: Arc<AtomicBool>, stop_notify: Arc<Notify>) {
         info!(
             "Memulai Browser History Scanner (Chrome/Edge, interval: {}s)...",
             self.scan_interval_secs
         );
 
-        // Scan awal 15 detik setelah start agar service selesai inisialisasi dulu
-        for _ in 0..15 {
-            if stop_signal.load(Ordering::Relaxed) {
+        // Scan awal 15 detik setelah start agar service selesai inisialisasi dulu (bangun instan saat shutdown)
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            _ = stop_notify.notified() => {
+                info!("Browser History Scanner dihentikan.");
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        loop {
-            if stop_signal.load(Ordering::Relaxed) {
-                break;
-            }
-
+        while !stop_signal.load(Ordering::Relaxed) {
             let storage_clone = self.storage.clone();
             let scan_res = tokio::task::spawn_blocking(move || scan_all_profiles(&storage_clone)).await;
             match scan_res {
@@ -195,10 +193,9 @@ impl BrowserHistoryScanner {
                 }
             }
 
-            let mut waited = 0u64;
-            while waited < self.scan_interval_secs && !stop_signal.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                waited += 1;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(self.scan_interval_secs)) => {}
+                _ = stop_notify.notified() => break,
             }
         }
 

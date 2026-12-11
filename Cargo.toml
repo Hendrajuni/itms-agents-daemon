@@ -1,9 +1,22 @@
 [package]
 name = "itms-agents-daemon"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 authors = ["ITMS Engineering Team"]
 description = "ITMS Endpoint Telemetry Agent Daemon for Windows"
+
+[[bin]]
+name = "itms-agents-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "itms-agent-control"
+path = "src/bin/itms-agent-control.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:eframe"]
 
 [dependencies]
 # Async Runtime & Networking
@@ -29,8 +42,15 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
-    "Win32_Security"
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO"
 ] }
+
+# Optional GUI dependency (HANYA untuk binary itms-agent-control.exe, tidak masuk itms-agents-daemon.exe)
+eframe = { version = "0.29", optional = true, default-features = false, features = ["default_fonts", "glow"] }
 
 # Local Storage / Offline Buffer
 rusqlite = { version = "0.31", features = ["bundled"] }

@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo ==============================================================
-echo   ITMS Endpoint Agent Daemon v0.6.0 - Foreground Debug Runner
+echo   ITMS Endpoint Agent Daemon v0.6.1 - Foreground Debug Runner
 echo ==============================================================
 echo.
 echo Mode ini menjalankan agent langsung di jendela konsol saat ini.
