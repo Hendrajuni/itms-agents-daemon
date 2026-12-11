@@ -17,7 +17,7 @@ fn main() {
 
         let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.6.1.0" processorArchitecture="amd64" name="ITMS.AgentControl" type="win32"/>
+  <assemblyIdentity version="0.6.2.0" processorArchitecture="amd64" name="ITMS.AgentControl" type="win32"/>
   <description>ITMS Endpoint Agent Admin Control</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

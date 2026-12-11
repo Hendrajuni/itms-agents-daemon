@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.6.1-brightgreen.svg)](releases/v0.6.1/)
+[![Release Version](https://img.shields.io/badge/release-v0.6.2-brightgreen.svg)](releases/v0.6.2/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,7 @@
 
 ## 🌟 Fitur Utama
 
+* **🔐 Central Password Sync & SYSTEM-Only Security Cache (v0.6.2):** Menutup celah edit `agent.toml` via Notepad — `admin_password_hash` kini disinkronkan otomatis dari heartbeat ITMS Pro (`security_config`) ke `C:\ProgramData\ITMS\security.dat` dengan NTFS ACL terkunci `SYSTEM:(F)` (*Access Denied* bagi user biasa maupun Local Admin). Named Pipe IPC hanya membaca dari `security.dat`.
 * **🔒 Enterprise Anti-Stop / Anti-Disable Hardening & Fast OTA Self-Healing (v0.6.1):**
   * **Dual-Layer OTA Restart & Fast Graceful Shutdown (< 1–5 detik):** Menghapus `timeout /t` (yang gagal di Session 0), mengganti seluruh sleep panjang dengan `tokio::select!` + `Notify` dan hard timeout 5 detik, lalu memicu Native Windows SCM Recovery (`ServiceSpecific(42)` + `failureflag=1`) beserta detached polling fallback helper.
   * **4-Level User-Mode Tamper Protection (Opsi 2 — Zero Kernel Driver / Anti-BSOD):** Berjalan otomatis (*Self-Configuring / Zero-Reinstall*) saat service menyala:
@@ -59,7 +60,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.1/`](releases/v0.6.1/) / [`releases/latest/`](releases/latest/).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.2/`](releases/v0.6.2/) / [`releases/latest/`](releases/latest/).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -124,8 +125,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.6.1/                 # Arsip rilis v0.6.1 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.6.1)
+│   ├── v0.6.2/                 # Arsip rilis v0.6.2 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.6.2)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)

@@ -15,6 +15,7 @@ pub const OTA_RESTART_EXIT_CODE: u32 = 42;
 
 pub const WATCHDOG_TASK_NAME: &str = "ITMSAgentWatchdog";
 pub const MAINTENANCE_LOCK_PATH: &str = r"C:\ProgramData\ITMS\maintenance.lock";
+pub const SECURITY_CACHE_PATH: &str = r"C:\ProgramData\ITMS\security.dat";
 
 /// SDDL Terkunci (Opsi 2 Strict Enterprise):
 /// - SY (LocalSystem): GA (Full Control)
@@ -443,7 +444,94 @@ pub fn hash_admin_password(password: &str) -> String {
     format!("sha256-iter${}${}${}", HASH_ITERATIONS, salt, hash)
 }
 
-/// Memverifikasi plaintext password terhadap `admin_password_hash` dari `agent.toml`.
+/// Memvalidasi apakah string hash memiliki format `sha256-iter$<iters>$<salt>$<64-hex>` yang valid.
+pub fn is_valid_admin_password_hash(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split('$').collect();
+    match parts.as_slice() {
+        ["sha256-iter", iter_str, salt, hex_hash] => {
+            let valid_iter = iter_str
+                .parse::<u32>()
+                .map(|i| i > 0 && i <= 5_000_000)
+                .unwrap_or(false);
+            let valid_salt = !salt.is_empty();
+            let valid_hex =
+                hex_hash.len() == 64 && hex_hash.bytes().all(|b| b.is_ascii_hexdigit());
+            valid_iter && valid_salt && valid_hex
+        }
+        _ => false,
+    }
+}
+
+/// Internal testable helper untuk menyimpan hash password admin ke path tertentu (idempoten).
+fn save_synced_admin_password_hash_to(
+    path: &Path,
+    hash: &str,
+    apply_system_acl: bool,
+) -> Result<bool, String> {
+    let trimmed = hash.trim();
+    if !is_valid_admin_password_hash(trimmed) {
+        return Err("Format admin_password_hash tidak valid (wajib sha256-iter$...)".to_string());
+    }
+
+    // Idempoten: jangan tulis ulang jika isi sudah sama
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing.trim() == trimmed {
+            return Ok(false);
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder security cache: {}", e))?;
+    }
+
+    fs::write(path, trimmed)
+        .map_err(|e| format!("Gagal menulis security cache {:?}: {}", path, e))?;
+
+    if apply_system_acl {
+        let path_str = path.to_string_lossy().to_string();
+        let out = Command::new("icacls.exe")
+            .args([&path_str, "/inheritance:r", "/grant:r", "SYSTEM:(F)"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Gagal menjalankan icacls pada security.dat: {}", e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            warn!(
+                "Peringatan icacls pada {}: {}",
+                path_str,
+                stderr.trim()
+            );
+        }
+    }
+
+    Ok(true)
+}
+
+/// Internal testable helper untuk membaca hash password admin dari path tertentu.
+fn load_synced_admin_password_hash_from(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Menyimpan `admin_password_hash` hasil sinkronisasi heartbeat ITMS Pro ke `C:\ProgramData\ITMS\security.dat`
+/// dengan ACL terkunci khusus `NT AUTHORITY\SYSTEM` (`SYSTEM:(F)`). Mengembalikan `Ok(true)` jika ada pembaruan.
+pub fn save_synced_admin_password_hash(hash: &str) -> Result<bool, String> {
+    save_synced_admin_password_hash_to(Path::new(SECURITY_CACHE_PATH), hash, true)
+}
+
+/// Membaca `admin_password_hash` dari cache terkunci `C:\ProgramData\ITMS\security.dat`.
+pub fn load_synced_admin_password_hash() -> Option<String> {
+    load_synced_admin_password_hash_from(Path::new(SECURITY_CACHE_PATH))
+}
+
+/// Memverifikasi plaintext password terhadap `admin_password_hash`.
 pub fn verify_admin_password(password: &str, stored_hash: &str) -> bool {
     let stored = stored_hash.trim();
     if stored.is_empty() || password.is_empty() {
@@ -496,5 +584,46 @@ mod tests {
         let stored = format!("sha256$mysalt${}", simple_hash);
         assert!(verify_admin_password("Admin123!", &stored));
         assert!(!verify_admin_password("Admin123", &stored));
+    }
+
+    #[test]
+    fn test_save_and_load_synced_admin_password_hash_idempotent() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "itms_security_cache_test_{}.dat",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_path);
+
+        assert_eq!(load_synced_admin_password_hash_from(&tmp_path), None);
+
+        // Format tidak valid harus ditolak
+        assert!(save_synced_admin_password_hash_to(&tmp_path, "plaintext-bad", false).is_err());
+        assert!(!is_valid_admin_password_hash("sha256$salt$short"));
+
+        let valid_hash = hash_admin_password("CentralITMS#2026");
+        assert!(is_valid_admin_password_hash(&valid_hash));
+
+        // Penulisan pertama -> Ok(true)
+        assert_eq!(
+            save_synced_admin_password_hash_to(&tmp_path, &valid_hash, false).unwrap(),
+            true
+        );
+        assert_eq!(
+            load_synced_admin_password_hash_from(&tmp_path),
+            Some(valid_hash.clone())
+        );
+
+        // Penulisan kedua dengan hash identik -> idempoten Ok(false)
+        assert_eq!(
+            save_synced_admin_password_hash_to(&tmp_path, &valid_hash, false).unwrap(),
+            false
+        );
+
+        // Verifikasi password terhadap hash yang dimuat dari cache
+        let loaded = load_synced_admin_password_hash_from(&tmp_path).unwrap();
+        assert!(verify_admin_password("CentralITMS#2026", &loaded));
+        assert!(!verify_admin_password("WrongPass", &loaded));
+
+        let _ = fs::remove_file(&tmp_path);
     }
 }

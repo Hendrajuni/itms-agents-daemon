@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo ==============================================================
-echo   ITMS Endpoint Agent Daemon v0.6.1 - Service Installer
+echo   ITMS Endpoint Agent Daemon v0.6.2 - Service Installer
 echo ==============================================================
 echo.
 

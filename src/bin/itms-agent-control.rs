@@ -350,35 +350,24 @@ impl AgentControlApp {
                 }
             }
             Err(_) => {
-                // Fallback Offline Mode: jika service sedang Stopped (Maintenance Mode), verifikasi via agent.toml lokal
-                let exe_opt = detect_install_exe_from_scm();
-                let toml_opt = find_agent_toml_path(exe_opt.as_deref());
-                let Some(toml_path) = toml_opt else {
-                    self.feedback_msg =
-                        "Daemon sedang berhenti dan file agent.toml tidak ditemukan.".to_string();
-                    self.feedback_is_error = true;
-                    return;
-                };
-                let (stored_hash, _) = read_toml_security_and_server(&toml_path);
-                if stored_hash.is_empty() {
-                    self.feedback_msg =
-                        "admin_password_hash belum dikonfigurasi di [security] agent.toml."
-                            .to_string();
-                    self.feedback_is_error = true;
-                    return;
-                }
-                if verify_password_local(&pw, &stored_hash) {
+                // Service sedang berhenti (Named Pipe tidak aktif).
+                // Jangan membaca admin_password_hash dari agent.toml (anti-bypass Notepad).
+                // Jika sudah dalam Authorized Maintenance Mode (maintenance.lock ada), izinkan masuk ke mode
+                // Offline Maintenance agar Admin dapat menjalankan Start & Re-Lock atau Authorized Uninstall.
+                if Path::new(MAINTENANCE_LOCK_PATH).exists() {
                     self.authenticated = true;
                     self.offline_mode = true;
                     self.active_password = pw;
                     self.password_input.clear();
                     self.status = build_offline_status();
                     self.feedback_msg =
-                        "Mode Offline (Service Stopped) — terautentikasi via agent.toml lokal."
+                        "Mode Offline Maintenance (Service Stopped). Klik 'Start & Re-Lock' untuk menyalakan kembali."
                             .to_string();
                     self.feedback_is_error = false;
                 } else {
-                    self.feedback_msg = "Password Admin IT salah!".to_string();
+                    self.feedback_msg =
+                        "Tidak dapat terhubung ke Named Pipe ITMSAgentControl (pastikan ITMSAgentService berjalan)."
+                            .to_string();
                     self.feedback_is_error = true;
                 }
             }

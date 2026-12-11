@@ -1,4 +1,3 @@
-use crate::config::AgentConfig;
 use crate::hardening;
 use crate::service::SERVICE_NAME;
 use serde::{Deserialize, Serialize};
@@ -128,18 +127,16 @@ impl ControlIpcContext {
     }
 
     pub fn handle_request(&self, req: &ControlRequest) -> ControlResponse {
-        // Muat config terbaru agar perubahan admin_password_hash di agent.toml langsung terbaca
-        let cfg = AgentConfig::load_or_default();
-        let stored_hash = cfg.security.admin_password_hash.trim();
-
-        if stored_hash.is_empty() {
+        // BACA HANYA dari cache terkunci SYSTEM-only (`C:\ProgramData\ITMS\security.dat`) hasil sync ITMS Pro.
+        // JANGAN membaca agent.toml agar edit lewat Notepad oleh Local Admin tidak bisa mem-bypass Tamper Protection.
+        let Some(stored_hash) = hardening::load_synced_admin_password_hash() else {
             return ControlResponse {
                 ok: false,
-                message: "admin_password_hash belum dikonfigurasi pada [security] di agent.toml. Jalankan 'itms-agents-daemon.exe hash-password' untuk membuatnya.".to_string(),
+                message: "Password Tamper Protection belum disinkronkan dari server ITMS Pro. Atur di menu Integrations -> Remote Support -> Agent Tamper Protection Password lalu tunggu 1 siklus heartbeat.".to_string(),
                 locked_until_secs: 0,
                 status: None,
             };
-        }
+        };
 
         // Cek rate limit brute-force
         {
@@ -156,7 +153,7 @@ impl ControlIpcContext {
         }
 
         // Verifikasi password hash
-        if !hardening::verify_admin_password(&req.password, stored_hash) {
+        if !hardening::verify_admin_password(&req.password, &stored_hash) {
             let lock_secs = {
                 let mut limiter = self.rate_limiter.lock().unwrap();
                 limiter.record_failure()

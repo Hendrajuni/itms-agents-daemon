@@ -1,5 +1,6 @@
 use crate::classifier::is_ignored_network_process_or_domain;
 use crate::config::{DeviceConfig, ServerConfig};
+use crate::hardening;
 use crate::hardware::{HardwareCollector, SystemMetrics};
 use crate::remote_support::{self, RustDeskServerConfig};
 use crate::software::{InstalledApp, SoftwareScanner};
@@ -71,6 +72,15 @@ pub struct EventLogPayloadItem {
     pub details: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SecurityConfigPayload {
+    #[serde(default)]
+    pub admin_password_hash: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub updated_at: Option<String>,
+}
+
 /// Struktur deserialisasi respons server ITMS (termasuk antrean perintah Two-Way Command Queue)
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerPushResponse {
@@ -83,6 +93,8 @@ pub struct ServerPushResponse {
     pub remote_command: Option<String>,
     #[serde(default)]
     pub rustdesk_config: Option<RustDeskServerConfig>,
+    #[serde(default)]
+    pub security_config: Option<SecurityConfigPayload>,
 }
 
 pub struct TelemetryFlusher {
@@ -255,8 +267,21 @@ impl TelemetryFlusher {
             let status_code = res.status().as_u16();
             let resp_text = res.text().await.unwrap_or_default();
 
-            // Two-Way Command Queue & Remote Support Config Sync
+            // Two-Way Command Queue, Security Config Sync & Remote Support Config Sync
             if let Ok(server_resp) = serde_json::from_str::<ServerPushResponse>(&resp_text) {
+                if let Some(sec_cfg) = server_resp.security_config {
+                    if let Some(ref hash) = sec_cfg.admin_password_hash {
+                        let trimmed = hash.trim();
+                        if !trimmed.is_empty() && hardening::is_valid_admin_password_hash(trimmed) {
+                            match hardening::save_synced_admin_password_hash(trimmed) {
+                                Ok(true) => info!("Security Config: admin_password_hash diperbarui dan dikunci (SYSTEM-only) di {}.", hardening::SECURITY_CACHE_PATH),
+                                Ok(false) => debug!("Security Config: admin_password_hash sudah sinkron."),
+                                Err(e) => warn!("Gagal menyimpan admin_password_hash ke security.dat: {}", e),
+                            }
+                        }
+                    }
+                }
+
                 if server_resp.command.as_deref() == Some("TRIGGER_FULL_SCAN") {
                     info!("⚡ Menerima perintah TRIGGER_FULL_SCAN dari server ITMS! Menjadwalkan full audit scan...");
                     self.force_full_sync.store(true, Ordering::SeqCst);
@@ -432,6 +457,10 @@ mod tests {
                 "remote_policy": "attended",
                 "installer_download_url": "/network/api/remote-support/rustdesk-installer/",
                 "installer_sha256": "327f60f9985699343bc311aeca4a9f09bc74e20480b6f2a1c83ad7cf741a746a"
+            },
+            "security_config": {
+                "admin_password_hash": "sha256-iter$100000$0123456789abcdef0123456789abcdef$327f60f9985699343bc311aeca4a9f09bc74e20480b6f2a1c83ad7cf741a746a",
+                "updated_at": "2026-12-11T08:10:00+00:00"
             }
         }"#;
         let parsed3: ServerPushResponse = serde_json::from_str(json_with_rd).unwrap();
@@ -444,6 +473,9 @@ mod tests {
             rd.installer_download_url,
             "/network/api/remote-support/rustdesk-installer/"
         );
+        let sec = parsed3.security_config.expect("security_config harus ter-parse");
+        let sec_hash = sec.admin_password_hash.expect("admin_password_hash harus ada");
+        assert!(hardening::is_valid_admin_password_hash(&sec_hash));
     }
 
     #[test]
