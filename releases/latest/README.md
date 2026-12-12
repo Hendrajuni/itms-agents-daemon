@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.6.2-brightgreen.svg)](releases/v0.6.2/)
+[![Release Version](https://img.shields.io/badge/release-v0.6.3-brightgreen.svg)](releases/v0.6.3/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,10 @@
 
 ## 🌟 Fitur Utama
 
+* **📸 On-Demand Desktop Forensic Screenshot (`CAPTURE_SCREENSHOT`) & RustDesk Unattended Hardening (v0.6.3):**
+  * **Session 0 Isolation Bridge (`src/screenshot.rs`):** Saat menerima `remote_command = "CAPTURE_SCREENSHOT"`, service `LocalSystem` mendeteksi sesi konsol aktif (`WTSGetActiveConsoleSessionId` + `WTSActive` + `WTSUserName`), meluncurkan child process kilat `itms-agents-daemon.exe --capture-screen <tmp>` di sesi user via `WTSQueryUserToken` + `CreateProcessAsUserW` (`winsta0\default`, `CREATE_NO_WINDOW`, timeout 10 detik), melewati otomatis saat Lock Screen / Screensaver / frame hitam, lalu menangkap layar via GDI `BitBlt` (DPI-aware), resize maks `1280px`, kompres JPEG quality 70, dan unggah ke `POST /network/api/telemetry/screenshot/` (menghormati HTTP `403` Privacy Guard tanpa retry).
+  * **RustDesk `unattended` vs `attended` & Central Permanent Password:** Menyelaraskan `approve-mode` (`password` vs `click`) dan `verification-method` (`use-permanent-password` vs `use-temporary-password`), serta menerapkan `unattended_password` secara idempoten lewat SHA-256 cache (`C:\ProgramData\ITMS\rustdesk_pwd.hash`) via `rustdesk.exe --password` dari `LocalSystem`.
+  * **Anti-Stop Hardening Windows Service `RustDesk`:** Jika `harden_rustdesk_service = true`, menerapkan SDDL DACL Lock (`SY` Full Control; `BA`/`IU`/`SU` Read/Query Only) dan SCM Auto-Recovery (`restart/5000`) secara idempoten agar user standar maupun Local Admin tidak bisa menghentikan service RustDesk dari taskbar tray.
 * **🔐 Central Password Sync & SYSTEM-Only Security Cache (v0.6.2):** Menutup celah edit `agent.toml` via Notepad — `admin_password_hash` kini disinkronkan otomatis dari heartbeat ITMS Pro (`security_config`) ke `C:\ProgramData\ITMS\security.dat` dengan NTFS ACL terkunci `SYSTEM:(F)` (*Access Denied* bagi user biasa maupun Local Admin). Named Pipe IPC hanya membaca dari `security.dat`.
 * **🔒 Enterprise Anti-Stop / Anti-Disable Hardening & Fast OTA Self-Healing (v0.6.1):**
   * **Dual-Layer OTA Restart & Fast Graceful Shutdown (< 1–5 detik):** Menghapus `timeout /t` (yang gagal di Session 0), mengganti seluruh sleep panjang dengan `tokio::select!` + `Notify` dan hard timeout 5 detik, lalu memicu Native Windows SCM Recovery (`ServiceSpecific(42)` + `failureflag=1`) beserta detached polling fallback helper.
@@ -51,16 +55,16 @@
 * **📦 Installed Software Inventory Audit Scanner:** Pemindaian seluruh aplikasi terinstal di Windows Registry (HKLM 64-bit, WOW6432Node, HKCU per-user) dengan sinkronisasi otomatis ke database pusat.
 * **💾 Offline-First FIFO Storage Buffer:** Menyimpan antrean telemetri ke database lokal SQLite (`%PROGRAMDATA%\ITMS\buffer\telemetry_queue.db`) saat koneksi terputus dan otomatis di-drain saat kembali online.
 * **🛡️ Kinerja Ringan & Aman (Non-Intrusive):**
-  * Ukuran binary tunggal: **~3.2 MB** (*zero external DLL*).
+  * Ukuran binary tunggal: **~3.6 MB** (*zero external DLL*).
   * Penggunaan memori: **< 15 MB RAM**, beban CPU idle: **< 0.1%**.
-  * Tidak menggunakan driver packet capture pihak ketiga (tanpa WinPcap/Npcap), tanpa screen capture, tanpa keylogger, dan 100% patuh Microsoft Defender & UU PDP.
+  * Tidak menggunakan driver packet capture pihak ketiga (tanpa WinPcap/Npcap), tanpa keylogger, screenshot murni *on-demand* dengan Privacy Guard server, dan 100% patuh Microsoft Defender & UU PDP.
 
 ---
 
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.2/`](releases/v0.6.2/) / [`releases/latest/`](releases/latest/).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.3/`](releases/v0.6.3/) / [`releases/latest/`](releases/latest/).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -125,8 +129,9 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.6.2/                 # Arsip rilis v0.6.2 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.6.2)
+│   ├── v0.6.3/                 # Arsip rilis v0.6.3 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   ├── v0.6.2/                 # Arsip rilis v0.6.2
+│   └── latest/                 # Salinan rilis terbaru (v0.6.3)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)
@@ -142,7 +147,8 @@ itms-agents-daemon/
 │   ├── hardware.rs             # Endpoint identity (IP Helper API MAC & UUID) & system metrics
 │   ├── main.rs                 # CLI entry point & worker coordinator
 │   ├── net_etw.rs              # Kernel TCPIP event stream accounting (ETW)
-│   ├── remote_support.rs       # RustDesk discovery, idempotent RustDesk2.toml auto-inject & policy enforcer
+│   ├── remote_support.rs       # RustDesk discovery, idempotent RustDesk2.toml, unattended pwd & service hardening
+│   ├── screenshot.rs           # Session-0 safe on-demand forensic screenshot capture (GDI BitBlt + JPEG) & upload
 │   ├── service.rs              # Windows Service Control Manager wrapper
 │   ├── software.rs             # Windows Registry software audit scanner
 │   ├── spec.rs                 # Hardware & OS specification extractor

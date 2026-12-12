@@ -30,53 +30,69 @@ pub const SDDL_UNLOCKED: &str =
 
 const HASH_ITERATIONS: u32 = 100_000;
 
-/// Level 1: Konfigurasi Windows Service Recovery (`sc failure` + `sc failureflag 1`).
-pub fn configure_service_recovery() -> Result<(), String> {
+/// Level 1 (Generik): Konfigurasi Windows Service Recovery (`sc failure` + opsional `sc failureflag 1`).
+pub fn configure_service_recovery_for(
+    service_name: &str,
+    actions: &str,
+    set_failure_flag: bool,
+) -> Result<(), String> {
     let out1 = Command::new("sc.exe")
         .args([
             "failure",
-            SERVICE_NAME,
+            service_name,
             "reset=",
             "86400",
             "actions=",
-            "restart/3000/restart/10000/restart/30000",
+            actions,
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Gagal menjalankan sc failure: {}", e))?;
+        .map_err(|e| format!("Gagal menjalankan sc failure pada {}: {}", service_name, e))?;
 
     if !out1.status.success() {
         let msg = String::from_utf8_lossy(&out1.stdout);
-        return Err(format!("sc failure gagal: {}", msg.trim()));
+        return Err(format!("sc failure {} gagal: {}", service_name, msg.trim()));
     }
 
-    let out2 = Command::new("sc.exe")
-        .args(["failureflag", SERVICE_NAME, "1"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Gagal menjalankan sc failureflag: {}", e))?;
+    if set_failure_flag {
+        let out2 = Command::new("sc.exe")
+            .args(["failureflag", service_name, "1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Gagal menjalankan sc failureflag pada {}: {}", service_name, e))?;
 
-    if !out2.status.success() {
-        let msg = String::from_utf8_lossy(&out2.stdout);
-        return Err(format!("sc failureflag gagal: {}", msg.trim()));
+        if !out2.status.success() {
+            let msg = String::from_utf8_lossy(&out2.stdout);
+            return Err(format!("sc failureflag {} gagal: {}", service_name, msg.trim()));
+        }
     }
 
     Ok(())
 }
 
-/// Level 3: Terapkan SDDL DACL Lock pada `ITMSAgentService`.
-pub fn apply_sddl_lock() -> Result<(), String> {
+/// Level 1: Konfigurasi Windows Service Recovery (`sc failure` + `sc failureflag 1`) untuk `ITMSAgentService`.
+pub fn configure_service_recovery() -> Result<(), String> {
+    configure_service_recovery_for(SERVICE_NAME, "restart/3000/restart/10000/restart/30000", true)
+}
+
+/// Level 3 (Generik): Terapkan SDDL DACL Lock pada Windows Service tertentu (`SY`=Full Control, `BA`/`IU`/`SU`=Read Only).
+pub fn apply_sddl_lock_for_service(service_name: &str) -> Result<(), String> {
     let out = Command::new("sc.exe")
-        .args(["sdset", SERVICE_NAME, SDDL_LOCKED])
+        .args(["sdset", service_name, SDDL_LOCKED])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Gagal menjalankan sc sdset (lock): {}", e))?;
+        .map_err(|e| format!("Gagal menjalankan sc sdset (lock) pada {}: {}", service_name, e))?;
 
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stdout);
-        return Err(format!("sc sdset lock gagal: {}", msg.trim()));
+        return Err(format!("sc sdset lock {} gagal: {}", service_name, msg.trim()));
     }
     Ok(())
+}
+
+/// Level 3: Terapkan SDDL DACL Lock pada `ITMSAgentService`.
+pub fn apply_sddl_lock() -> Result<(), String> {
+    apply_sddl_lock_for_service(SERVICE_NAME)
 }
 
 /// Membuka kunci SDDL ke default Windows (hanya dipanggil saat Authorized Maintenance / Uninstall / Emergency Unlock).
@@ -115,10 +131,10 @@ pub fn parse_sddl_is_locked(sddl: &str) -> bool {
     false
 }
 
-/// Mengecek status SDDL lock live pada Windows SCM.
-pub fn is_sddl_locked() -> bool {
+/// Mengecek status SDDL lock live pada Windows SCM untuk service tertentu.
+pub fn is_sddl_locked_for_service(service_name: &str) -> bool {
     let Ok(out) = Command::new("sc.exe")
-        .args(["sdshow", SERVICE_NAME])
+        .args(["sdshow", service_name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
@@ -129,6 +145,11 @@ pub fn is_sddl_locked() -> bool {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_sddl_is_locked(&stdout)
+}
+
+/// Mengecek status SDDL lock live pada Windows SCM untuk `ITMSAgentService`.
+pub fn is_sddl_locked() -> bool {
+    is_sddl_locked_for_service(SERVICE_NAME)
 }
 
 /// Mengecek apakah file penanda `maintenance.lock` sedang aktif.

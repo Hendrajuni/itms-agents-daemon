@@ -1,0 +1,166 @@
+# ITMS Endpoint Agent Daemon (Windows)
+
+[![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
+[![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
+[![Release Version](https://img.shields.io/badge/release-v0.6.3-brightgreen.svg)](releases/v0.6.3/)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+**ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
+
+---
+
+## 🌟 Fitur Utama
+
+* **📸 On-Demand Desktop Forensic Screenshot (`CAPTURE_SCREENSHOT`) & RustDesk Unattended Hardening (v0.6.3):**
+  * **Session 0 Isolation Bridge (`src/screenshot.rs`):** Saat menerima `remote_command = "CAPTURE_SCREENSHOT"`, service `LocalSystem` mendeteksi sesi konsol aktif (`WTSGetActiveConsoleSessionId` + `WTSActive` + `WTSUserName`), meluncurkan child process kilat `itms-agents-daemon.exe --capture-screen <tmp>` di sesi user via `WTSQueryUserToken` + `CreateProcessAsUserW` (`winsta0\default`, `CREATE_NO_WINDOW`, timeout 10 detik), melewati otomatis saat Lock Screen / Screensaver / frame hitam, lalu menangkap layar via GDI `BitBlt` (DPI-aware), resize maks `1280px`, kompres JPEG quality 70, dan unggah ke `POST /network/api/telemetry/screenshot/` (menghormati HTTP `403` Privacy Guard tanpa retry).
+  * **RustDesk `unattended` vs `attended` & Central Permanent Password:** Menyelaraskan `approve-mode` (`password` vs `click`) dan `verification-method` (`use-permanent-password` vs `use-temporary-password`), serta menerapkan `unattended_password` secara idempoten lewat SHA-256 cache (`C:\ProgramData\ITMS\rustdesk_pwd.hash`) via `rustdesk.exe --password` dari `LocalSystem`.
+  * **Anti-Stop Hardening Windows Service `RustDesk`:** Jika `harden_rustdesk_service = true`, menerapkan SDDL DACL Lock (`SY` Full Control; `BA`/`IU`/`SU` Read/Query Only) dan SCM Auto-Recovery (`restart/5000`) secara idempoten agar user standar maupun Local Admin tidak bisa menghentikan service RustDesk dari taskbar tray.
+* **🔐 Central Password Sync & SYSTEM-Only Security Cache (v0.6.2):** Menutup celah edit `agent.toml` via Notepad — `admin_password_hash` kini disinkronkan otomatis dari heartbeat ITMS Pro (`security_config`) ke `C:\ProgramData\ITMS\security.dat` dengan NTFS ACL terkunci `SYSTEM:(F)` (*Access Denied* bagi user biasa maupun Local Admin). Named Pipe IPC hanya membaca dari `security.dat`.
+* **🔒 Enterprise Anti-Stop / Anti-Disable Hardening & Fast OTA Self-Healing (v0.6.1):**
+  * **Dual-Layer OTA Restart & Fast Graceful Shutdown (< 1–5 detik):** Menghapus `timeout /t` (yang gagal di Session 0), mengganti seluruh sleep panjang dengan `tokio::select!` + `Notify` dan hard timeout 5 detik, lalu memicu Native Windows SCM Recovery (`ServiceSpecific(42)` + `failureflag=1`) beserta detached polling fallback helper.
+  * **4-Level User-Mode Tamper Protection (Opsi 2 — Zero Kernel Driver / Anti-BSOD):** Berjalan otomatis (*Self-Configuring / Zero-Reinstall*) saat service menyala:
+    1. Windows Service Recovery (`sc failure` restart 3s/10s/30s + `failureflag=1`).
+    2. Penghapusan `ServiceControlAccept::STOP` di SCM (tombol Stop mati di `services.msc`).
+    3. SDDL DACL Lockdown (`SY` = Full Control; `BA`/`IU`/`SU` = Query/Read Only — mencabut `WP`, `DC`, `SD`).
+    4. Windows Scheduled Task `ITMSAgentWatchdog` (`SYSTEM`, tiap 5 menit + OnStart) yang memulihkan `StartType=Automatic`, SDDL Lock, dan menyalakan service jika mati (tetap menghormati `C:\ProgramData\ITMS\maintenance.lock`).
+  * **Portable Password-Protected Admin Control GUI (`admin-tools/itms-agent-control.exe`):** Aplikasi GUI terpisah (`egui`/`eframe`, UAC `requireAdministrator`, zero external runtime, **tidak masuk ke `.zip` PC user**) yang berkomunikasi via Named Pipe `\\.\pipe\ITMSAgentControl` (DACL `SYSTEM` + `Administrators`, verifikasi salted SHA-256 + anti brute-force) untuk *Stop Maintenance*, *Restart*, *Start & Re-Lock*, dan *Authorized Uninstall*.
+* **📥 Controlled Silent Install RustDesk (`INSTALL_RUSTDESK`) (v0.6.0):** Modul `remote_support` kini mendukung perintah jarak jauh `remote_command = "INSTALL_RUSTDESK"` dari respons heartbeat ITMS-Pro:
+  * **Anti-Double-Install Guard:** Berjalan asinkron di background task (`tokio::spawn`) dengan proteksi `AtomicBool` agar tidak terjadi instalasi ganda.
+  * **Unduh Aman & Verifikasi SHA-256 100%:** Mendukung `installer_download_url` relatif/absolut dengan header autentikasi (`X-ITMS-Agent-Key`, `X-ITMS-Agent-Token`, `X-Machine-UUID`), menyimpan ke `%PROGRAMDATA%\ITMS\tmp\rustdesk-installer.exe`, dan langsung abort + hapus file jika hash SHA-256 tidak cocok.
+  * **Zero-Touch Provisioning:** Menjalankan `--silent-install`, membersihkan file sementara, lalu otomatis menerapkan `RustDesk2.toml` (`id_server`, `relay_server`, `public_key`, `remote_policy`) sehingga `rustdesk_id` dan status `"running"` langsung terlaporkan di heartbeat berikutnya.
+* **🖥️ Remote Support (RustDesk) Discovery & Idempotent Auto-Config (v0.5.0):** Modul `remote_support` untuk orkestrasi RustDesk Self-Hosted secara dinamis (*zero-hardcode*, 100% multi-client dari respons heartbeat ITMS-Pro):
+  * **Discovery Otomatis:** Mendeteksi status instalasi & Windows Service `RustDesk` (`running` / `stopped` / `not_installed`) serta membaca `RustDesk ID` dari `RustDesk.toml` (prioritas Session 0) dengan fallback `rustdesk.exe --get-id`.
+  * **Auto-Inject Config & Policy Enforcement:** Menyelaraskan `RustDesk2.toml` (`rendezvous_server`, `custom-rendezvous-server`, `relay-server`, `key`) sambil mempertahankan seluruh field existing, serta menegakkan kebijakan `attended`, `unattended`, dan `disabled` (menghentikan service).
+  * **Idempotent & Anti-Restart-Loop:** Hanya menulis ulang `RustDesk2.toml` dan merestart service `RustDesk` jika nilai konfigurasi benar-benar berubah.
+
+* **🌐 Real Browser History Scanner (v0.4.0):** Modul `browser_history` yang secara periodik (tiap 2 menit) membaca database SQLite `History` milik **Google Chrome** & **Microsoft Edge** pada seluruh profil `C:\Users\*` (`Default` & `Profile *`) menggunakan *safe read-only temp copy* (tanpa mengunci browser yang sedang terbuka) dan *incremental watermark* lokal. Mengirimkan data kunjungan bersih (`browser_visits`: domain, judul halaman, nama browser, jumlah kunjungan, dan jam akses) ke ITMS-Pro.
+* **🔒 Enterprise Browser Policy Enforcer (v0.4.0):** Modul `browser_policy` yang secara otomatis menerapkan Windows Enterprise Registry Policy (`HKLM`) untuk Chrome & Edge: menonaktifkan **DNS-over-HTTPS (`DnsOverHttpsMode = "off"`)** agar seluruh DNS lookup melewati Windows DNS Client, serta menonaktifkan mode **Incognito / InPrivate**.
+* **🚀 Zero-Brick OTA Auto-Updater (v0.4.0):** Modul `updater` yang memungkinkan pembaruan binary agen secara otomatis dan aman lewat HTTPS port 443 tanpa intervensi manual di laptop karyawan (termasuk WFH):
+  * Cek manifest SemVer berkala ke `GET /network/api/agent/latest-release/` (mendukung mode rollout `canary` & `all`).
+  * Unduh binary ke `.new`, verifikasi integritas **SHA-256**, jalankan *smoke test* (`--version`), lakukan **Atomic Rename Swap** (`.exe` → `.old`, `.new` → `.exe` dengan rollback otomatis jika gagal), lalu restart service secara bersih dan hapus `.old` saat menyala kembali.
+* **🛡️ Windows EventLog Real-Time Push Ingestion (v0.3.0):** Modul background subscriber pengawas Windows Event Log (`eventlog_watcher`) yang berjalan murni secara *event-driven* (**0% CPU idle**) via Win32 `EvtSubscribe` (`EvtSubscribeToFutureEvents`).
+  * **Insiden Keamanan (Security Channel):** Menangkap Brute-Force Logon Failed (Event 4625), User Account Created (4720), User Deleted (4726), dan Account Lockout (4740).
+  * **Kesehatan Sistem & Stabilitas (System Channel):** Menangkap Service Crash (7034), Service Stopped (7036 dengan filter kebisingan), File System NTFS Corrupt (55), Volume Disk Corrupt (98), Planned Restart/Shutdown (1074), dan Kernel-Power Dirty Reboot / BSOD / Mati Lampu (41).
+  * **Prinsip Anti-Lokalisasi & Deterministik:** Deskripsi pesan dirangkai deterministik dalam Bahasa Inggris standar dari data mentah `<EventData>`, bebas kendala perbedaan bahasa sistem operasi.
+  * **Ketahanan Offline (SQLite Buffer):** Disimpan ke tabel `event_log_queue` di `%PROGRAMDATA%\ITMS\buffer\telemetry_queue.db` (kuota 20 MB FIFO drop) dan otomatis di-drain secara bertahap (batch 50 entri) via endpoint `POST /network/api/logs/ingest/` dengan header ganda `X-ITMS-Agent-Key`, `X-ITMS-Agent-Token`, dan `X-Machine-UUID`.
+* **🎯 Native IP Helper MAC Binding & Physical Interface Detection (v0.2.4):** Deteksi identitas antarmuka jaringan fisik (Wi-Fi / Ethernet) menggunakan Windows Native IP Helper API (`GetAdaptersAddresses`), mengorelasikan MAC address fisik secara akurat dengan rute IP outbound lokal aktif, serta memfilter adapter virtual yang tidak relevan (TAP, OpenVPN, Wi-Fi Direct Virtual Adapter, VPN tunnel) agar terhindar dari duplikasi entri IPAM.
+* **🏷️ Device Identity Override Support (v0.2.4):** Mendukung konfigurasi *override* IP, MAC address, dan Hostname melalui seksi `[device]` pada `agent.toml`, memudahkan pengujian di luar jaringan kantor (WFH / remote) agar telemetri tetap terpetakan ke entri endpoint kantor yang tepat.
+* **🛡️ Windows Internal Process Filtering & Noise Suppression (v0.2.3):** Mengabaikan koneksi proses sistem Windows internal (`mpcmdrun.exe`, `svchost.exe`, `textinputhost.exe`, `msmpeng.exe`, `searchhost.exe`, `smartscreen.exe`, PID 0, PID 4, dll.) dan mencegah pengiriman proses yang gagal di-resolve namanya (`pid_*.exe`), menjaga database ITMS-Pro tetap bersih.
+* **🔧 Robust Windows Service Installer (v0.2.3+):** Skrip `install-service.bat` dan wrapper Service Control Manager native menggunakan sintaks parameter `sc.exe` yang tepat dengan evaluasi errorlevel aman, memastikan instalasi dan *auto-start* service berjalan mulus.
+* **⚡ Two-Way Command Queue & On-Demand Audit (v0.2.2):** Menerima instruksi instan `TRIGGER_FULL_SCAN` dari dashboard web ITMS-Pro (Django) saat admin mengklik tombol `[⚡ Sinkronkan]`, langsung memicu audit hardware & inventaris software secara *real-time* tanpa menunggu siklus 24 jam.
+* **📊 Windows Native TCPIP Traffic Accounting Engine (v0.2.1+):** Menangkap byte riil TCP/UDP data transfer via kernel Windows *Event Tracing for Windows* (ETW Provider: `Microsoft-Windows-TCPIP`) tanpa driver pihak ketiga (*zero Npcap/WinPcap*), mengagregasikan volume traffic fisik per domain dan proses aplikasi.
+* **🌐 Windows DNS ETW Sniffer Engine:** Menangkap query DNS via ETW (`Microsoft-Windows-DNS-Client`, Event ID 3008) beserta Process ID (PID) pemanggil, bahkan pada mode *Incognito* / *DoH*.
+* **🕒 Active Window & Screen Time Tracker:** Pelacakan durasi aktif jendela aplikasi dan judul situs browser dengan deteksi otomatis status *User Idle* (> 5 menit tidak ada input mouse/keyboard).
+* **💻 Hardware & OS Specification Extractor:** Ekstraksi otomatis Manufacturer, Model, BIOS Serial Number / Service Tag, OS Edition & Build, CPU (Cores/Threads), Total RAM (MB), GPU Display Adapter, dan partisi drive storage (`C:`, `D:`, free space).
+* **📦 Installed Software Inventory Audit Scanner:** Pemindaian seluruh aplikasi terinstal di Windows Registry (HKLM 64-bit, WOW6432Node, HKCU per-user) dengan sinkronisasi otomatis ke database pusat.
+* **💾 Offline-First FIFO Storage Buffer:** Menyimpan antrean telemetri ke database lokal SQLite (`%PROGRAMDATA%\ITMS\buffer\telemetry_queue.db`) saat koneksi terputus dan otomatis di-drain saat kembali online.
+* **🛡️ Kinerja Ringan & Aman (Non-Intrusive):**
+  * Ukuran binary tunggal: **~3.6 MB** (*zero external DLL*).
+  * Penggunaan memori: **< 15 MB RAM**, beban CPU idle: **< 0.1%**.
+  * Tidak menggunakan driver packet capture pihak ketiga (tanpa WinPcap/Npcap), tanpa keylogger, screenshot murni *on-demand* dengan Privacy Guard server, dan 100% patuh Microsoft Defender & UU PDP.
+
+---
+
+## 🚀 Panduan Instalasi Cepat
+
+### 1. Unduh Berkas Rilis
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.3/`](releases/v0.6.3/) / [`releases/latest/`](releases/latest/).
+
+### 2. Konfigurasi `agent.toml`
+Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
+```toml
+[server]
+# Gunakan domain publik atau IP VPS ITMS
+url = "https://itms.domain-anda.com/network/api/telemetry/push/"
+# Sesuaikan dengan ITMS_AGENT_SECRET_KEY pada file .env server ITMS
+agent_key = "GANTI_DENGAN_AGENT_SECRET_KEY_ANDA"
+flusher_interval_secs = 60
+batch_size = 100
+request_timeout_secs = 15
+
+[tracker]
+window_sampling_secs = 3
+idle_threshold_secs = 300
+
+[storage]
+db_path = "C:\\ProgramData\\ITMS\\buffer\\telemetry_queue.db"
+max_db_size_mb = 50
+
+[logging]
+level = "info"
+
+[device]
+# Opsional: Override IP, MAC, atau Hostname untuk simulasi / environment pengujian khusus (misal WFH)
+# override_ip = "192.168.1.155"
+# override_mac = "D0:39:57:7C:BB:67"
+# override_hostname = "DESKTOP-SM73UFF"
+
+[policy]
+enforce_browser_policy = true
+browser_history_interval_secs = 120
+
+[updater]
+enabled = true
+check_interval_secs = 3600
+```
+
+### 3. Jalankan Agent
+
+#### Opsi A: Daftarkan sebagai Windows Service (Permanen di Background)
+Klik kanan file **`install-service.bat`** lalu pilih **"Run as Administrator"**.  
+Service akan terdaftar sebagai `ITMSAgentService` dengan tipe startup `Automatic` (berjalan terus di background).
+
+* Untuk menyalakan: Jalankan `start-service.bat` atau via PowerShell: `Start-Service ITMSAgentService`
+* Untuk mematikan: Jalankan `stop-service.bat` atau via PowerShell: `Stop-Service ITMSAgentService`
+* Untuk mencabut service: Klik kanan `uninstall-service.bat` -> **"Run as Administrator"**.
+
+#### Opsi B: Mode Interaktif / Debug (Konsol Foreground)
+Jalankan file **`run-interactive.bat`** atau melalui terminal:
+```powershell
+.\itms-agents-daemon.exe run
+```
+Tekan `Ctrl + C` untuk keluar secara aman.
+
+---
+
+## 🏗️ Struktur Proyek
+
+```text
+itms-agents-daemon/
+├── config/                     # Template konfigurasi agent (agent.toml.example)
+├── releases/                   # Bundel rilis binary & script instalasi
+│   ├── v0.6.3/                 # Arsip rilis v0.6.3 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   ├── v0.6.2/                 # Arsip rilis v0.6.2
+│   └── latest/                 # Salinan rilis terbaru (v0.6.3)
+├── src/                        # Kode sumber Rust
+│   ├── bin/
+│   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)
+│   ├── browser_history.rs      # Safe Chrome/Edge SQLite History scanner & watermark
+│   ├── browser_policy.rs       # HKLM Enterprise Browser Policy enforcer (DoH=off, no Incognito)
+│   ├── classifier.rs           # Domain normalizer & FQDN classifier
+│   ├── config.rs               # TOML configuration loader, policy, updater & [security] settings
+│   ├── control_ipc.rs          # Named Pipe IPC server (\\.\pipe\ITMSAgentControl) + anti brute-force
+│   ├── dns_etw.rs              # Event Tracing for Windows DNS sniffer
+│   ├── eventlog_watcher.rs     # Windows EventLog push-subscriber (Security & System)
+│   ├── flusher.rs              # HTTP batch flusher (activities, browser_visits, event logs & RustDesk sync)
+│   ├── hardening.rs            # 4-Level Tamper Protection (Recovery, SDDL Lock, Watchdog, Password Hash)
+│   ├── hardware.rs             # Endpoint identity (IP Helper API MAC & UUID) & system metrics
+│   ├── main.rs                 # CLI entry point & worker coordinator
+│   ├── net_etw.rs              # Kernel TCPIP event stream accounting (ETW)
+│   ├── remote_support.rs       # RustDesk discovery, idempotent RustDesk2.toml, unattended pwd & service hardening
+│   ├── screenshot.rs           # Session-0 safe on-demand forensic screenshot capture (GDI BitBlt + JPEG) & upload
+│   ├── service.rs              # Windows Service Control Manager wrapper
+│   ├── software.rs             # Windows Registry software audit scanner
+│   ├── spec.rs                 # Hardware & OS specification extractor
+│   ├── storage.rs              # SQLite FIFO queue, browser visits queue & watermarks
+│   ├── traffic.rs              # Network traffic & DNS resolution aggregator
+│   ├── updater.rs              # Zero-Brick OTA Auto-Updater (SHA-256 + smoke test + atomic swap)
+│   └── window_tracker.rs       # Foreground window title & user idle tracker
+├── Cargo.toml                  # Rust dependencies & LTO profile configuration
+└── README.md                   # Dokumentasi repositori
+```
+
+---
+
+## 📄 Lisensi
+Didistribusikan di bawah lisensi MIT. Lihat berkas `LICENSE` untuk informasi lebih lanjut.

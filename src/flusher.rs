@@ -3,6 +3,7 @@ use crate::config::{DeviceConfig, ServerConfig};
 use crate::hardening;
 use crate::hardware::{HardwareCollector, SystemMetrics};
 use crate::remote_support::{self, RustDeskServerConfig};
+use crate::screenshot;
 use crate::software::{InstalledApp, SoftwareScanner};
 use crate::spec::{DeviceSpec, SpecCollector};
 use crate::storage::TelemetryStorage;
@@ -105,6 +106,7 @@ pub struct TelemetryFlusher {
     last_inventory_sync: Arc<Mutex<Option<Instant>>>,
     force_full_sync: Arc<AtomicBool>,
     rustdesk_installing: Arc<AtomicBool>,
+    screenshot_capturing: Arc<AtomicBool>,
 }
 
 impl TelemetryFlusher {
@@ -123,6 +125,7 @@ impl TelemetryFlusher {
             last_inventory_sync: Arc::new(Mutex::new(None)),
             force_full_sync: Arc::new(AtomicBool::new(false)),
             rustdesk_installing: Arc::new(AtomicBool::new(false)),
+            screenshot_capturing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -287,34 +290,63 @@ impl TelemetryFlusher {
                     self.force_full_sync.store(true, Ordering::SeqCst);
                 }
 
-                if server_resp.remote_command.as_deref() == Some("INSTALL_RUSTDESK") {
-                    if let Some(rd_cfg) = server_resp.rustdesk_config.clone() {
+                match server_resp.remote_command.as_deref() {
+                    Some("INSTALL_RUSTDESK") => {
+                        if let Some(rd_cfg) = server_resp.rustdesk_config.clone() {
+                            if self
+                                .rustdesk_installing
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                info!("⚡ Menerima perintah INSTALL_RUSTDESK dari server ITMS! Memulai instalasi di background...");
+                                let install_flag = self.rustdesk_installing.clone();
+                                let srv_cfg = self.server_cfg.clone();
+                                let uuid_str = identity.machine_uuid.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) =
+                                        remote_support::install_rustdesk_silent(srv_cfg, uuid_str, rd_cfg)
+                                            .await
+                                    {
+                                        error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
+                                    }
+                                    install_flag.store(false, Ordering::SeqCst);
+                                });
+                            } else {
+                                info!("Perintah INSTALL_RUSTDESK diabaikan karena proses instalasi sedang berjalan.");
+                            }
+                        } else {
+                            warn!("Menerima INSTALL_RUSTDESK tetapi rustdesk_config tidak tersedia di respons server.");
+                        }
+                    }
+                    Some("CAPTURE_SCREENSHOT") => {
                         if self
-                            .rustdesk_installing
+                            .screenshot_capturing
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                             .is_ok()
                         {
-                            info!("⚡ Menerima perintah INSTALL_RUSTDESK dari server ITMS! Memulai instalasi di background...");
-                            let install_flag = self.rustdesk_installing.clone();
+                            info!("⚡ Menerima perintah CAPTURE_SCREENSHOT dari server ITMS! Memulai capture di background...");
+                            let cap_flag = self.screenshot_capturing.clone();
                             let srv_cfg = self.server_cfg.clone();
                             let uuid_str = identity.machine_uuid.clone();
+                            let ip_str = effective_ip.to_string();
                             tokio::spawn(async move {
-                                if let Err(e) =
-                                    remote_support::install_rustdesk_silent(srv_cfg, uuid_str, rd_cfg)
-                                        .await
-                                {
-                                    error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
-                                }
-                                install_flag.store(false, Ordering::SeqCst);
+                                screenshot::capture_and_upload_screenshot(srv_cfg, uuid_str, ip_str)
+                                    .await;
+                                cap_flag.store(false, Ordering::SeqCst);
                             });
                         } else {
-                            info!("Perintah INSTALL_RUSTDESK diabaikan karena proses instalasi sedang berjalan.");
+                            info!("Perintah CAPTURE_SCREENSHOT diabaikan karena proses capture sebelumnya masih berjalan.");
                         }
-                    } else {
-                        warn!("Menerima INSTALL_RUSTDESK tetapi rustdesk_config tidak tersedia di respons server.");
+
+                        if let Some(rd_cfg) = server_resp.rustdesk_config {
+                            remote_support::apply_rustdesk_config(&rd_cfg);
+                        }
                     }
-                } else if let Some(rd_cfg) = server_resp.rustdesk_config {
-                    remote_support::apply_rustdesk_config(&rd_cfg);
+                    _ => {
+                        if let Some(rd_cfg) = server_resp.rustdesk_config {
+                            remote_support::apply_rustdesk_config(&rd_cfg);
+                        }
+                    }
                 }
             }
 
@@ -476,6 +508,27 @@ mod tests {
         let sec = parsed3.security_config.expect("security_config harus ter-parse");
         let sec_hash = sec.admin_password_hash.expect("admin_password_hash harus ada");
         assert!(hardening::is_valid_admin_password_hash(&sec_hash));
+
+        let json_capture = r#"{
+            "status": "success",
+            "remote_command": "CAPTURE_SCREENSHOT",
+            "rustdesk_config": {
+                "enabled": true,
+                "id_server": "remote.domain.com",
+                "relay_server": "remote.domain.com",
+                "public_key": "PUBKEY==",
+                "default_policy": "unattended",
+                "remote_policy": "unattended",
+                "unattended_password": "SecretUnattended#2026",
+                "harden_rustdesk_service": true
+            }
+        }"#;
+        let parsed4: ServerPushResponse = serde_json::from_str(json_capture).unwrap();
+        assert_eq!(parsed4.remote_command.as_deref(), Some("CAPTURE_SCREENSHOT"));
+        let rd4 = parsed4.rustdesk_config.expect("rustdesk_config harus ter-parse");
+        assert_eq!(rd4.remote_policy, "unattended");
+        assert_eq!(rd4.unattended_password, "SecretUnattended#2026");
+        assert!(rd4.harden_rustdesk_service);
     }
 
     #[test]

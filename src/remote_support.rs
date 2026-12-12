@@ -1,12 +1,15 @@
 use crate::config::ServerConfig;
+use crate::hardening;
 use crate::updater::{compute_file_sha256, resolve_download_url};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -16,6 +19,11 @@ const RUSTDESK_EXE_PATH: &str = r"C:\Program Files\RustDesk\rustdesk.exe";
 const RUSTDESK_SERVICE_NAME: &str = "RustDesk";
 const RUSTDESK_CONFIG_DIR: &str =
     r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config";
+const RUSTDESK_PWD_HASH_PATH: &str = r"C:\ProgramData\ITMS\rustdesk_pwd.hash";
+const RUSTDESK_RECOVERY_ACTIONS: &str = "restart/5000/restart/5000/restart/5000";
+
+/// Penanda in-memory agar hardening service RustDesk bersifat idempoten per sesi startup / pasca instalasi baru.
+static RUSTDESK_HARDENED_APPLIED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustDeskStatusInfo {
@@ -38,6 +46,10 @@ pub struct RustDeskServerConfig {
     pub default_policy: String,
     #[serde(default)]
     pub remote_policy: String,
+    #[serde(default)]
+    pub unattended_password: String,
+    #[serde(default)]
+    pub harden_rustdesk_service: bool,
     #[serde(default)]
     pub installer_download_url: String,
     #[serde(default)]
@@ -248,7 +260,10 @@ pub fn reconcile_rustdesk2_toml(
                 }
             }
             "unattended" => {
-                if options.remove("approve-mode").is_some() {
+                if set_string_if_changed(options, "approve-mode", "password") {
+                    changed = true;
+                }
+                if set_string_if_changed(options, "verification-method", "use-permanent-password") {
                     changed = true;
                 }
             }
@@ -287,6 +302,142 @@ fn start_rustdesk_service() {
         .output();
 }
 
+/// Menghitung hash SHA-256 hex lowercase untuk teks password unattended.
+pub fn compute_password_sha256(password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(password.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    hex
+}
+
+/// Menjalankan `C:\Program Files\RustDesk\rustdesk.exe --password <password>` secara silent dengan timeout 15 detik.
+fn set_rustdesk_permanent_password_cli(password: &str) -> Result<(), String> {
+    let exe_path = Path::new(RUSTDESK_EXE_PATH);
+    if !exe_path.exists() {
+        return Err(format!("Executable RustDesk tidak ditemukan di {}", RUSTDESK_EXE_PATH));
+    }
+
+    let mut child = Command::new(exe_path)
+        .args(["--password", password])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Gagal menjalankan rustdesk.exe --password: {}", e))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "rustdesk.exe --password selesai dengan exit code {:?}",
+                    status.code()
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Timeout (15 detik) saat menerapkan permanent password RustDesk".to_string());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("Error menunggu rustdesk.exe --password: {}", e)),
+        }
+    }
+}
+
+/// Helper testable & idempoten untuk menyinkronkan permanent password RustDesk terhadap cache hash lokal.
+/// Mengembalikan `Ok(true)` jika password diperbarui, atau `Ok(false)` jika sudah sinkron / kosong.
+pub fn sync_unattended_password_with_runner<F>(
+    password: &str,
+    hash_cache_path: &Path,
+    apply_fn: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    let trimmed = password.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+
+    let desired_hash = compute_password_sha256(trimmed);
+    if let Ok(existing_hash) = fs::read_to_string(hash_cache_path) {
+        if existing_hash.trim().eq_ignore_ascii_case(&desired_hash) {
+            return Ok(false);
+        }
+    }
+
+    apply_fn(trimmed)?;
+
+    if let Some(parent) = hash_cache_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder cache hash password RustDesk: {}", e))?;
+    }
+    fs::write(hash_cache_path, &desired_hash)
+        .map_err(|e| format!("Gagal menyimpan hash password RustDesk ke {:?}: {}", hash_cache_path, e))?;
+
+    Ok(true)
+}
+
+/// Menerapkan Anti-Stop Hardening pada Windows Service `RustDesk` secara idempoten:
+/// 1. SDDL DACL Lock (`SY`=Full Control; `BA`/`IU`/`SU`=Read/Query Only).
+/// 2. SCM Auto-Recovery (`sc.exe failure RustDesk reset= 86400 actions= restart/5000/restart/5000/restart/5000`).
+pub fn ensure_rustdesk_service_hardening() {
+    if RUSTDESK_HARDENED_APPLIED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    if query_rustdesk_service_state().is_none() {
+        debug!("Service RustDesk belum terdaftar; menunda anti-stop hardening.");
+        return;
+    }
+
+    let mut sddl_ok = true;
+    if !hardening::is_sddl_locked_for_service(RUSTDESK_SERVICE_NAME) {
+        match hardening::apply_sddl_lock_for_service(RUSTDESK_SERVICE_NAME) {
+            Ok(()) => info!(
+                "RustDesk Anti-Stop Hardening aktif: SDDL DACL Lock diterapkan pada service '{}'.",
+                RUSTDESK_SERVICE_NAME
+            ),
+            Err(e) => {
+                warn!("Gagal menerapkan SDDL Lock pada service RustDesk: {}", e);
+                sddl_ok = false;
+            }
+        }
+    } else {
+        debug!("SDDL DACL Lock pada service RustDesk sudah aktif.");
+    }
+
+    let mut recovery_ok = true;
+    match hardening::configure_service_recovery_for(
+        RUSTDESK_SERVICE_NAME,
+        RUSTDESK_RECOVERY_ACTIONS,
+        false,
+    ) {
+        Ok(()) => info!(
+            "RustDesk Anti-Stop Hardening aktif: SCM Auto-Recovery ({}) diterapkan.",
+            RUSTDESK_RECOVERY_ACTIONS
+        ),
+        Err(e) => {
+            warn!("Gagal menerapkan SCM Auto-Recovery pada service RustDesk: {}", e);
+            recovery_ok = false;
+        }
+    }
+
+    if sddl_ok && recovery_ok {
+        RUSTDESK_HARDENED_APPLIED.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Menerapkan konfigurasi & policy RustDesk dari respons heartbeat ITMS Pro secara idempotent.
 /// Mengembalikan `true` jika ada perubahan config atau state service yang dilakukan.
 pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
@@ -296,13 +447,14 @@ pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
 
     let status = collect_rustdesk_status();
     if status.rustdesk_status == "not_installed" {
+        RUSTDESK_HARDENED_APPLIED.store(false, Ordering::Relaxed);
         debug!("RustDesk belum terpasang di endpoint; melewati auto-inject config.");
         return false;
     }
 
     let policy = effective_policy(cfg);
 
-    // Kebijakan disabled: hentikan service jika sedang berjalan
+    // Kebijakan disabled: hentikan service jika sedang berjalan (SY tetap punya Full Control untuk stop)
     if policy == "disabled" {
         if status.rustdesk_status == "running" {
             info!("Remote Support policy='disabled': menghentikan Windows Service RustDesk.");
@@ -321,6 +473,7 @@ pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
     let config_path = config_dir.join("RustDesk2.toml");
 
     let existing_content = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut needs_restart = false;
 
     match reconcile_rustdesk2_toml(&existing_content, cfg) {
         Ok(Some(new_content)) => {
@@ -333,31 +486,61 @@ pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
                 return false;
             }
             info!(
-                "Konfigurasi RustDesk2.toml diperbarui (server={}, policy={}). Merestart service RustDesk...",
+                "Konfigurasi RustDesk2.toml diperbarui (server={}, policy={}).",
                 cfg.id_server.trim(),
                 policy
             );
-            stop_rustdesk_service();
-            start_rustdesk_service();
-            true
+            needs_restart = true;
         }
-        Ok(None) => {
-            // Config sudah identik; hanya start service jika sebelumnya stopped (misal baru diaktifkan dari disabled)
-            if status.rustdesk_status == "stopped" {
-                info!(
-                    "Konfigurasi RustDesk sudah sinkron (policy={}), menyalakan service RustDesk yang sedang berhenti.",
-                    policy
-                );
-                start_rustdesk_service();
-                return true;
-            }
-            false
-        }
+        Ok(None) => {}
         Err(e) => {
             warn!("Melewati pembaruan RustDesk2.toml karena error parsing: {}", e);
-            false
+            return false;
         }
     }
+
+    // Central Unattended Permanent Password (idempoten via SHA-256 cache di C:\ProgramData\ITMS\rustdesk_pwd.hash)
+    if policy == "unattended" && !cfg.unattended_password.trim().is_empty() {
+        let hash_path = Path::new(RUSTDESK_PWD_HASH_PATH);
+        match sync_unattended_password_with_runner(
+            &cfg.unattended_password,
+            hash_path,
+            set_rustdesk_permanent_password_cli,
+        ) {
+            Ok(true) => {
+                info!("Central Unattended Permanent Password RustDesk berhasil diperbarui via LocalSystem.");
+                needs_restart = true;
+            }
+            Ok(false) => {
+                debug!("Central Unattended Permanent Password RustDesk sudah sinkron.");
+            }
+            Err(e) => {
+                warn!("Gagal menyinkronkan permanent password RustDesk: {}", e);
+            }
+        }
+    }
+
+    let mut changed = false;
+    if needs_restart {
+        info!("Merestart Windows Service RustDesk agar konfigurasi/password baru aktif...");
+        stop_rustdesk_service();
+        start_rustdesk_service();
+        changed = true;
+    } else if status.rustdesk_status == "stopped" {
+        info!(
+            "Konfigurasi RustDesk sudah sinkron (policy={}), menyalakan service RustDesk yang sedang berhenti.",
+            policy
+        );
+        start_rustdesk_service();
+        changed = true;
+    }
+
+    // Anti-Stop Hardening pada Windows Service RustDesk (idempoten)
+    if cfg.harden_rustdesk_service {
+        ensure_rustdesk_service_hardening();
+    }
+
+    changed
 }
 
 /// Memvalidasi string SHA-256 (harus tepat 64 karakter hex) dan menormalisasi ke lowercase.
@@ -527,7 +710,10 @@ pub async fn install_rustdesk_silent(
     info!("Silent install RustDesk selesai. Menunggu 5 detik agar Windows Service RustDesk terbentuk...");
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    // 6. Auto-inject RustDesk2.toml & terapkan policy
+    // Reset flag hardening agar service RustDesk yang baru terpasang langsung di-harden
+    RUSTDESK_HARDENED_APPLIED.store(false, Ordering::Relaxed);
+
+    // 6. Auto-inject RustDesk2.toml, terapkan policy, password, & anti-stop hardening
     let cfg_apply = cfg.clone();
     let _ = tokio::task::spawn_blocking(move || apply_rustdesk_config(&cfg_apply)).await;
     info!("Instalasi & auto-konfigurasi RustDesk selesai. ID akan dilaporkan pada heartbeat berikutnya.");
@@ -547,6 +733,8 @@ mod tests {
             public_key: "TEST_PUBLIC_KEY_BASE64==".to_string(),
             default_policy: "attended".to_string(),
             remote_policy: policy.to_string(),
+            unattended_password: String::new(),
+            harden_rustdesk_service: false,
             installer_download_url: String::new(),
             installer_sha256: String::new(),
         }
@@ -635,7 +823,7 @@ custom-existing-opt = 'keep-me'
     }
 
     #[test]
-    fn test_reconcile_unattended_removes_approve_mode_and_fallback_relay() {
+    fn test_reconcile_unattended_sets_password_mode_and_fallback_relay() {
         let existing = r#"
 rendezvous_server = 'remote.example.test:21116'
 
@@ -644,17 +832,25 @@ custom-rendezvous-server = 'remote.example.test'
 relay-server = 'remote.example.test'
 key = 'TEST_PUBLIC_KEY_BASE64=='
 approve-mode = 'click'
+verification-method = 'use-temporary-password'
 "#;
         let mut cfg = sample_cfg("unattended");
         cfg.relay_server = String::new(); // uji fallback relay_server -> id_server
 
         let updated = reconcile_rustdesk2_toml(existing, &cfg)
             .expect("reconcile harus sukses")
-            .expect("penghapusan approve-mode harus dianggap perubahan");
+            .expect("perubahan approve-mode & verification-method harus terdeteksi");
 
         let parsed: toml::Table = updated.parse().unwrap();
         let opts = parsed.get("options").unwrap().as_table().unwrap();
-        assert!(opts.get("approve-mode").is_none());
+        assert_eq!(
+            opts.get("approve-mode").and_then(|v| v.as_str()),
+            Some("password")
+        );
+        assert_eq!(
+            opts.get("verification-method").and_then(|v| v.as_str()),
+            Some("use-permanent-password")
+        );
         assert_eq!(
             opts.get("relay-server").and_then(|v| v.as_str()),
             Some("remote.example.test")
@@ -663,6 +859,65 @@ approve-mode = 'click'
         // Idempotent pada pass kedua
         let second_pass = reconcile_rustdesk2_toml(&updated, &cfg).unwrap();
         assert!(second_pass.is_none());
+    }
+
+    #[test]
+    fn test_sync_unattended_password_idempotent() {
+        let tmp_hash = std::env::temp_dir().join(format!(
+            "itms_rustdesk_pwd_hash_test_{}.hash",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_hash);
+
+        let mut invoke_count = 0usize;
+
+        // Password kosong -> tidak melakukan apa-apa
+        let res_empty = sync_unattended_password_with_runner("   ", &tmp_hash, |_| {
+            invoke_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!res_empty);
+        assert_eq!(invoke_count, 0);
+
+        // Pass 1: password baru -> runner dipanggil 1x dan hash tersimpan
+        let res1 = sync_unattended_password_with_runner("CentralITMS#Unattended1", &tmp_hash, |pwd| {
+            assert_eq!(pwd, "CentralITMS#Unattended1");
+            invoke_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(res1);
+        assert_eq!(invoke_count, 1);
+        assert_eq!(
+            fs::read_to_string(&tmp_hash).unwrap().trim(),
+            compute_password_sha256("CentralITMS#Unattended1")
+        );
+
+        // Pass 2: password identik -> idempoten, runner TIDAK dipanggil lagi
+        let res2 = sync_unattended_password_with_runner("CentralITMS#Unattended1", &tmp_hash, |_| {
+            invoke_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!res2);
+        assert_eq!(invoke_count, 1);
+
+        // Pass 3: rotasi password baru -> runner dipanggil lagi dan hash diperbarui
+        let res3 = sync_unattended_password_with_runner("RotatedPass#2026", &tmp_hash, |pwd| {
+            assert_eq!(pwd, "RotatedPass#2026");
+            invoke_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(res3);
+        assert_eq!(invoke_count, 2);
+        assert_eq!(
+            fs::read_to_string(&tmp_hash).unwrap().trim(),
+            compute_password_sha256("RotatedPass#2026")
+        );
+
+        let _ = fs::remove_file(&tmp_hash);
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod hardening;
 mod hardware;
 mod net_etw;
 mod remote_support;
+mod screenshot;
 mod service;
 mod software;
 mod spec;
@@ -74,6 +75,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "emergency-unlock" | "--emergency-unlock" => {
             // Prosedur darurat offline (dijalankan via PsExec -s sebagai SYSTEM)
             hardening::run_emergency_unlock();
+        }
+        "--capture-screen" | "capture-screen" => {
+            // Child process kilat di sesi user aktif untuk menangkap layar (mengatasi Session 0 Isolation)
+            let Some(out_path) = args.get(2) else {
+                eprintln!("Penggunaan: itms-agents-daemon --capture-screen <temp_image_path>");
+                std::process::exit(2);
+            };
+            let code = screenshot::run_capture_screen_cli(out_path);
+            std::process::exit(code);
         }
         "hash-password" | "--hash-password" => {
             let password = if let Some(arg_pw) = args.get(2) {
