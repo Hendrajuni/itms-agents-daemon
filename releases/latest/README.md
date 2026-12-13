@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.6.3-brightgreen.svg)](releases/v0.6.3/)
+[![Release Version](https://img.shields.io/badge/release-v0.6.4-brightgreen.svg)](releases/v0.6.4/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,10 @@
 
 ## 🌟 Fitur Utama
 
+* **⚡ Named Pipe IPC On-Demand Actions (`force_update` & `install_rustdesk`) (v0.6.4):**
+  * Memperluas Named Pipe `\\.\pipe\ITMSAgentControl` (tetap wajib lolos verifikasi Tamper Protection Password & anti brute-force):
+  * **`"force_update"`:** Langsung memicu pengecekan & eksekusi OTA Auto-Updater (`updater.rs`) tanpa menunggu timer interval, mengembalikan JSON status `update_status` (`"updating"` / `"up_to_date"` / `"error"`).
+  * **`"install_rustdesk"`:** Langsung memicu handler `INSTALL_RUSTDESK` (`remote_support.rs`) secara *asynchronous* di background menggunakan konfigurasi server terakhir dari siklus heartbeat (dengan proteksi anti-double-install).
 * **📸 On-Demand Desktop Forensic Screenshot (`CAPTURE_SCREENSHOT`) & RustDesk Unattended Hardening (v0.6.3):**
   * **Session 0 Isolation Bridge (`src/screenshot.rs`):** Saat menerima `remote_command = "CAPTURE_SCREENSHOT"`, service `LocalSystem` mendeteksi sesi konsol aktif (`WTSGetActiveConsoleSessionId` + `WTSActive` + `WTSUserName`), meluncurkan child process kilat `itms-agents-daemon.exe --capture-screen <tmp>` di sesi user via `WTSQueryUserToken` + `CreateProcessAsUserW` (`winsta0\default`, `CREATE_NO_WINDOW`, timeout 10 detik), melewati otomatis saat Lock Screen / Screensaver / frame hitam, lalu menangkap layar via GDI `BitBlt` (DPI-aware), resize maks `1280px`, kompres JPEG quality 70, dan unggah ke `POST /network/api/telemetry/screenshot/` (menghormati HTTP `403` Privacy Guard tanpa retry).
   * **RustDesk `unattended` vs `attended` & Central Permanent Password:** Menyelaraskan `approve-mode` (`password` vs `click`) dan `verification-method` (`use-permanent-password` vs `use-temporary-password`), serta menerapkan `unattended_password` secara idempoten lewat SHA-256 cache (`C:\ProgramData\ITMS\rustdesk_pwd.hash`) via `rustdesk.exe --password` dari `LocalSystem`.
@@ -64,7 +68,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.3/`](releases/v0.6.3/) / [`releases/latest/`](releases/latest/).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.4/`](releases/v0.6.4/) / [`releases/latest/`](releases/latest/).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -129,9 +133,9 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.6.3/                 # Arsip rilis v0.6.3 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   ├── v0.6.2/                 # Arsip rilis v0.6.2
-│   └── latest/                 # Salinan rilis terbaru (v0.6.3)
+│   ├── v0.6.4/                 # Arsip rilis v0.6.4 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   ├── v0.6.3/                 # Arsip rilis v0.6.3
+│   └── latest/                 # Salinan rilis terbaru (v0.6.4)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)

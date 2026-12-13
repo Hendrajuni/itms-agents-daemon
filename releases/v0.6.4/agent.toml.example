@@ -1,0 +1,59 @@
+# ITMS Endpoint Agent Configuration Template
+# Salin file ini menjadi 'config/agent.toml' atau ke '%PROGRAMDATA%\ITMS\agent.toml'
+
+[server]
+# URL endpoint backend ITMS-Pro untuk telemetri aktivitas aplikasi
+url = "https://itms.domain.com/network/api/telemetry/push/"
+# Opsional: URL endpoint backend ITMS-Pro untuk Windows EventLog ingestion (otomatis diturunkan dari url jika tidak diset)
+# logs_url = "https://itms.domain.com/network/api/logs/ingest/"
+# Token autentikasi agent (disesuaikan dengan Agent Key pada konfigurasi ITMS-Pro)
+agent_key = "sec-agent-token-xyz-123"
+# Interval pengiriman telemetri ke server (detik)
+flusher_interval_secs = 60
+# Ukuran batch maksimum per HTTP POST request
+batch_size = 100
+# Timeout HTTP request (detik)
+request_timeout_secs = 15
+
+[tracker]
+# Interval pengecekan active window (detik)
+window_sampling_secs = 3
+# Ambang batas waktu tidak ada input mouse/keyboard sebelum status idle diaktifkan (detik)
+idle_threshold_secs = 300
+
+[storage]
+# Path lokal database SQLite untuk offline queue buffer
+db_path = "C:\\ProgramData\\ITMS\\buffer\\telemetry_queue.db"
+# Batas maksimum ukuran database buffer (MB) sebelum dilakukan FIFO rolling
+max_db_size_mb = 50
+
+[logging]
+# Level log: trace, debug, info, warn, error
+level = "info"
+
+[device]
+# Opsional: Override IP, MAC, atau Hostname untuk simulasi / environment pengujian khusus
+# override_ip = "192.168.0.20"
+# override_mac = "F4:B5:20:32:30:D9"
+# override_hostname = "komputer-monitoring"
+
+[policy]
+# Terapkan HKLM Enterprise Browser Policy (DoH=off & nonaktifkan Incognito/InPrivate Chrome & Edge)
+enforce_browser_policy = true
+# Interval pemindaian riwayat browser Chrome/Edge (detik)
+browser_history_interval_secs = 120
+
+[updater]
+# Aktifkan OTA Auto-Update otomatis via HTTPS port 443 (SHA-256 + Smoke Test + Atomic Swap)
+enabled = true
+# Interval pengecekan versi terbaru ke server ITMS-Pro (detik)
+check_interval_secs = 3600
+
+# [security] (DEPRECATED sejak v0.6.2)
+# Password Tamper Protection sekarang disinkronkan otomatis dari server ITMS Pro
+# (menu Integrations -> Remote Support -> Agent Tamper Protection Password)
+# ke cache terkunci SYSTEM-only di C:\ProgramData\ITMS\security.dat.
+# admin_password_hash di agent.toml TIDAK lagi digunakan untuk mencegah bypass via Notepad.
+
+
+

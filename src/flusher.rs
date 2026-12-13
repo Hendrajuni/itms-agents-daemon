@@ -11,7 +11,7 @@ use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
@@ -106,11 +106,18 @@ pub struct TelemetryFlusher {
     last_inventory_sync: Arc<Mutex<Option<Instant>>>,
     force_full_sync: Arc<AtomicBool>,
     rustdesk_installing: Arc<AtomicBool>,
+    last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
     screenshot_capturing: Arc<AtomicBool>,
 }
 
 impl TelemetryFlusher {
-    pub fn new(server_cfg: ServerConfig, device_cfg: DeviceConfig, storage: Arc<TelemetryStorage>) -> Self {
+    pub fn new(
+        server_cfg: ServerConfig,
+        device_cfg: DeviceConfig,
+        storage: Arc<TelemetryStorage>,
+        rustdesk_installing: Arc<AtomicBool>,
+        last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
+    ) -> Self {
         let timeout = Duration::from_secs(server_cfg.request_timeout_secs);
         let client = reqwest::Client::builder()
             .timeout(timeout)
@@ -124,7 +131,8 @@ impl TelemetryFlusher {
             client,
             last_inventory_sync: Arc::new(Mutex::new(None)),
             force_full_sync: Arc::new(AtomicBool::new(false)),
-            rustdesk_installing: Arc::new(AtomicBool::new(false)),
+            rustdesk_installing,
+            last_rustdesk_config,
             screenshot_capturing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -290,27 +298,23 @@ impl TelemetryFlusher {
                     self.force_full_sync.store(true, Ordering::SeqCst);
                 }
 
+                if let Some(ref rd_cfg) = server_resp.rustdesk_config {
+                    if let Ok(mut guard) = self.last_rustdesk_config.write() {
+                        *guard = Some(rd_cfg.clone());
+                    }
+                }
+
                 match server_resp.remote_command.as_deref() {
                     Some("INSTALL_RUSTDESK") => {
                         if let Some(rd_cfg) = server_resp.rustdesk_config.clone() {
-                            if self
-                                .rustdesk_installing
-                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                                .is_ok()
-                            {
+                            if remote_support::spawn_install_rustdesk_async(
+                                &tokio::runtime::Handle::current(),
+                                self.rustdesk_installing.clone(),
+                                self.server_cfg.clone(),
+                                identity.machine_uuid.clone(),
+                                rd_cfg,
+                            ) {
                                 info!("⚡ Menerima perintah INSTALL_RUSTDESK dari server ITMS! Memulai instalasi di background...");
-                                let install_flag = self.rustdesk_installing.clone();
-                                let srv_cfg = self.server_cfg.clone();
-                                let uuid_str = identity.machine_uuid.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) =
-                                        remote_support::install_rustdesk_silent(srv_cfg, uuid_str, rd_cfg)
-                                            .await
-                                    {
-                                        error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
-                                    }
-                                    install_flag.store(false, Ordering::SeqCst);
-                                });
                             } else {
                                 info!("Perintah INSTALL_RUSTDESK diabaikan karena proses instalasi sedang berjalan.");
                             }

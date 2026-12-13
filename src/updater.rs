@@ -110,11 +110,50 @@ fn append_extension(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForceUpdateOutcome {
+    /// Update ditemukan dan berhasil diterapkan (restart SCM dijadwalkan), atau sedang berjalan.
+    Updating(String),
+    /// Versi agent sudah paling baru (tidak ada rilis baru).
+    UpToDate(String),
+    /// Gagal memeriksa, mengunduh, memverifikasi, atau menerapkan update.
+    Error(String),
+}
+
+impl ForceUpdateOutcome {
+    pub fn status_str(&self) -> &'static str {
+        match self {
+            Self::Updating(_) => "updating",
+            Self::UpToDate(_) => "up_to_date",
+            Self::Error(_) => "error",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Updating(m) | Self::UpToDate(m) | Self::Error(m) => m,
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        !matches!(self, Self::Error(_))
+    }
+}
+
+struct ResetBoolGuard<'a>(&'a AtomicBool);
+
+impl Drop for ResetBoolGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct OtaUpdater {
     server_cfg: ServerConfig,
     machine_uuid: String,
     check_interval_secs: u64,
     client: reqwest::Client,
+    updating: AtomicBool,
 }
 
 impl OtaUpdater {
@@ -129,6 +168,49 @@ impl OtaUpdater {
             machine_uuid,
             check_interval_secs: check_interval_secs.max(300),
             client,
+            updating: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_updating_for_test(&self, val: bool) {
+        self.updating.store(val, Ordering::SeqCst);
+    }
+
+    /// Langsung memicu pengecekan & eksekusi OTA updater tanpa menunggu timer interval.
+    pub async fn trigger_update_now(
+        &self,
+        stop_signal: &Arc<AtomicBool>,
+        stop_notify: &Arc<Notify>,
+        exit_code: &Arc<AtomicU32>,
+    ) -> ForceUpdateOutcome {
+        if self
+            .updating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return ForceUpdateOutcome::Updating(
+                "Proses pengecekan/pembaruan OTA sedang berjalan.".to_string(),
+            );
+        }
+        let _guard = ResetBoolGuard(&self.updating);
+
+        match self
+            .check_and_apply_update(stop_signal, stop_notify, exit_code)
+            .await
+        {
+            Ok(true) => ForceUpdateOutcome::Updating(
+                "OTA update ditemukan dan berhasil diterapkan. Restart service dijadwalkan via Windows SCM Recovery."
+                    .to_string(),
+            ),
+            Ok(false) => ForceUpdateOutcome::UpToDate(format!(
+                "Versi agent (v{}) sudah paling baru.",
+                env!("CARGO_PKG_VERSION")
+            )),
+            Err(e) => {
+                warn!("Force OTA Check/Update gagal: {}", e);
+                ForceUpdateOutcome::Error(format!("Gagal memeriksa/menerapkan OTA update: {}", e))
+            }
         }
     }
 
@@ -154,20 +236,29 @@ impl OtaUpdater {
         }
 
         while !stop_signal.load(Ordering::Relaxed) {
-            match self
-                .check_and_apply_update(&stop_signal, &stop_notify, &exit_code)
-                .await
+            if self
+                .updating
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
             {
-                Ok(true) => {
-                    info!("OTA Update diterapkan! Memicu shutdown cepat untuk restart SCM Recovery...");
-                    break;
+                let _guard = ResetBoolGuard(&self.updating);
+                match self
+                    .check_and_apply_update(&stop_signal, &stop_notify, &exit_code)
+                    .await
+                {
+                    Ok(true) => {
+                        info!("OTA Update diterapkan! Memicu shutdown cepat untuk restart SCM Recovery...");
+                        break;
+                    }
+                    Ok(false) => {
+                        debug!("OTA Check: versi agent sudah paling baru.");
+                    }
+                    Err(e) => {
+                        warn!("OTA Check/Update gagal (akan dicoba lagi pada siklus berikutnya): {}", e);
+                    }
                 }
-                Ok(false) => {
-                    debug!("OTA Check: versi agent sudah paling baru.");
-                }
-                Err(e) => {
-                    warn!("OTA Check/Update gagal (akan dicoba lagi pada siklus berikutnya): {}", e);
-                }
+            } else {
+                debug!("OTA Check timer dilewati karena proses OTA lain sedang berjalan.");
             }
 
             tokio::select! {

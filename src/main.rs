@@ -189,14 +189,29 @@ pub async fn run_daemon_loops(
         effective_hostname, effective_ip, effective_mac, identity.machine_uuid
     );
 
+    // Shared state lintas worker untuk Control IPC (`force_update` & `install_rustdesk`), OTA Updater, dan Flusher
+    let updater_enabled = cfg.updater.enabled;
+    let updater_worker = Arc::new(OtaUpdater::new(
+        cfg.server.clone(),
+        identity.machine_uuid.clone(),
+        cfg.updater.check_interval_secs,
+    ));
+    let rustdesk_installing = Arc::new(AtomicBool::new(false));
+    let last_rustdesk_config = Arc::new(std::sync::RwLock::new(None));
+
     // 0. Jalankan Named Pipe Admin Control Server (\\.\pipe\ITMSAgentControl)
     if enable_control_ipc {
         let ipc_ctx = Arc::new(control_ipc::ControlIpcContext {
             machine_uuid: identity.machine_uuid.clone(),
             server_url: cfg.server.url.clone(),
+            server_cfg: cfg.server.clone(),
             stop_signal: stop_signal.clone(),
             stop_notify: stop_notify.clone(),
             exit_code: exit_code.clone(),
+            updater: updater_worker.clone(),
+            last_rustdesk_config: last_rustdesk_config.clone(),
+            rustdesk_installing: rustdesk_installing.clone(),
+            runtime_handle: tokio::runtime::Handle::current(),
             rate_limiter: std::sync::Mutex::new(control_ipc::AuthRateLimiter::default()),
         });
         control_ipc::spawn_control_ipc_server(ipc_ctx);
@@ -331,7 +346,13 @@ pub async fn run_daemon_loops(
     });
 
     // 6. Jalankan HTTP Batch Flusher Loop (Telemetri Aktivitas & Windows EventLog)
-    let flusher = TelemetryFlusher::new(cfg.server.clone(), cfg.device.clone(), storage.clone());
+    let flusher = TelemetryFlusher::new(
+        cfg.server.clone(),
+        cfg.device.clone(),
+        storage.clone(),
+        rustdesk_installing.clone(),
+        last_rustdesk_config.clone(),
+    );
     let flusher_interval = Duration::from_secs(cfg.server.flusher_interval_secs);
     let stop_flusher = stop_signal.clone();
     let notify_flusher = stop_notify.clone();
@@ -388,18 +409,13 @@ pub async fn run_daemon_loops(
     });
 
     // 8. Jalankan OTA Auto-Updater (Zero-Brick SHA-256 + Atomic Swap + Native SCM Recovery)
-    let updater_enabled = cfg.updater.enabled;
-    let updater_worker = OtaUpdater::new(
-        cfg.server.clone(),
-        identity.machine_uuid.clone(),
-        cfg.updater.check_interval_secs,
-    );
     let stop_updater = stop_signal.clone();
     let notify_updater = stop_notify.clone();
     let exit_code_updater = exit_code.clone();
+    let updater_bg = updater_worker.clone();
     let updater_handle = tokio::spawn(async move {
         if updater_enabled {
-            updater_worker
+            updater_bg
                 .run(stop_updater, notify_updater, exit_code_updater)
                 .await;
         }

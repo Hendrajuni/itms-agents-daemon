@@ -1,11 +1,14 @@
+use crate::config::ServerConfig;
 use crate::hardening;
+use crate::remote_support::{self, RustDeskServerConfig};
 use crate::service::SERVICE_NAME;
+use crate::updater::OtaUpdater;
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
@@ -56,6 +59,9 @@ pub struct ControlResponse {
     pub locked_until_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentControlStatus>,
+    /// Status khusus untuk aksi `force_update`: `"updating"` | `"up_to_date"` | `"error"`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_status: Option<String>,
 }
 
 /// Rate limiter anti brute-force untuk autentikasi Admin Control GUI.
@@ -103,9 +109,14 @@ impl AuthRateLimiter {
 pub struct ControlIpcContext {
     pub machine_uuid: String,
     pub server_url: String,
+    pub server_cfg: ServerConfig,
     pub stop_signal: Arc<AtomicBool>,
     pub stop_notify: Arc<Notify>,
     pub exit_code: Arc<AtomicU32>,
+    pub updater: Arc<OtaUpdater>,
+    pub last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
+    pub rustdesk_installing: Arc<AtomicBool>,
+    pub runtime_handle: tokio::runtime::Handle,
     pub rate_limiter: Mutex<AuthRateLimiter>,
 }
 
@@ -129,12 +140,21 @@ impl ControlIpcContext {
     pub fn handle_request(&self, req: &ControlRequest) -> ControlResponse {
         // BACA HANYA dari cache terkunci SYSTEM-only (`C:\ProgramData\ITMS\security.dat`) hasil sync ITMS Pro.
         // JANGAN membaca agent.toml agar edit lewat Notepad oleh Local Admin tidak bisa mem-bypass Tamper Protection.
-        let Some(stored_hash) = hardening::load_synced_admin_password_hash() else {
+        self.handle_request_with_hash(req, hardening::load_synced_admin_password_hash())
+    }
+
+    fn handle_request_with_hash(
+        &self,
+        req: &ControlRequest,
+        stored_hash: Option<String>,
+    ) -> ControlResponse {
+        let Some(stored_hash) = stored_hash else {
             return ControlResponse {
                 ok: false,
                 message: "Password Tamper Protection belum disinkronkan dari server ITMS Pro. Atur di menu Integrations -> Remote Support -> Agent Tamper Protection Password lalu tunggu 1 siklus heartbeat.".to_string(),
                 locked_until_secs: 0,
                 status: None,
+                update_status: None,
             };
         };
 
@@ -148,6 +168,7 @@ impl ControlIpcContext {
                     message: format!("Terlalu banyak percobaan salah. Coba lagi dalam {} detik.", rem),
                     locked_until_secs: rem,
                     status: None,
+                    update_status: None,
                 };
             }
         }
@@ -172,6 +193,7 @@ impl ControlIpcContext {
                 message: msg,
                 locked_until_secs: lock_secs,
                 status: None,
+                update_status: None,
             };
         }
 
@@ -187,6 +209,7 @@ impl ControlIpcContext {
                 message: "Autentikasi berhasil.".to_string(),
                 locked_until_secs: 0,
                 status: Some(self.build_status()),
+                update_status: None,
             },
             "stop_maintenance" => {
                 info!("IPC: Menerima perintah STOP MAINTENANCE terotorisasi dari Admin Control GUI.");
@@ -196,6 +219,7 @@ impl ControlIpcContext {
                         message: format!("Gagal mengaktifkan maintenance.lock: {}", e),
                         locked_until_secs: 0,
                         status: Some(self.build_status()),
+                        update_status: None,
                     };
                 }
                 if let Err(e) = hardening::unlock_sddl() {
@@ -211,6 +235,7 @@ impl ControlIpcContext {
                     message: "Maintenance Mode aktif (Watchdog dijeda, SDDL dibuka). Service berhenti secara bersih (ExitCode=0).".to_string(),
                     locked_until_secs: 0,
                     status: Some(self.build_status()),
+                    update_status: None,
                 }
             }
             "restart" => {
@@ -227,6 +252,7 @@ impl ControlIpcContext {
                     message: "Restart aman dijadwalkan via Windows SCM Recovery (~3 detik).".to_string(),
                     locked_until_secs: 0,
                     status: Some(self.build_status()),
+                    update_status: None,
                 }
             }
             "start_relock" => {
@@ -237,6 +263,67 @@ impl ControlIpcContext {
                     message: "Proteksi Enterprise (SDDL Lock, Recovery & Watchdog) aktif dan terkunci kembali.".to_string(),
                     locked_until_secs: 0,
                     status: Some(self.build_status()),
+                    update_status: None,
+                }
+            }
+            "force_update" => {
+                info!("IPC: Menerima perintah FORCE UPDATE terotorisasi via Named Pipe.");
+                let outcome = self.runtime_handle.block_on(self.updater.trigger_update_now(
+                    &self.stop_signal,
+                    &self.stop_notify,
+                    &self.exit_code,
+                ));
+                ControlResponse {
+                    ok: outcome.is_ok(),
+                    message: outcome.message().to_string(),
+                    locked_until_secs: 0,
+                    status: Some(self.build_status()),
+                    update_status: Some(outcome.status_str().to_string()),
+                }
+            }
+            "install_rustdesk" => {
+                info!("IPC: Menerima perintah INSTALL RUSTDESK terotorisasi via Named Pipe.");
+                let last_cfg = self
+                    .last_rustdesk_config
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+
+                let Some(rd_cfg) = last_cfg else {
+                    warn!("IPC install_rustdesk ditolak: konfigurasi RustDesk dari server ITMS belum tersedia.");
+                    return ControlResponse {
+                        ok: false,
+                        message: "Konfigurasi RustDesk dari server ITMS belum tersedia. Tunggu 1 siklus heartbeat atau pastikan Remote Support aktif di server ITMS Pro.".to_string(),
+                        locked_until_secs: 0,
+                        status: Some(self.build_status()),
+                        update_status: None,
+                    };
+                };
+
+                if remote_support::spawn_install_rustdesk_async(
+                    &self.runtime_handle,
+                    self.rustdesk_installing.clone(),
+                    self.server_cfg.clone(),
+                    self.machine_uuid.clone(),
+                    rd_cfg,
+                ) {
+                    info!("IPC: Handler INSTALL_RUSTDESK dijadwalkan secara asynchronous di background.");
+                    ControlResponse {
+                        ok: true,
+                        message: "Instalasi RustDesk (INSTALL_RUSTDESK) dipicu secara asynchronous di background menggunakan konfigurasi server terakhir.".to_string(),
+                        locked_until_secs: 0,
+                        status: Some(self.build_status()),
+                        update_status: None,
+                    }
+                } else {
+                    info!("IPC install_rustdesk: proses instalasi RustDesk sedang berjalan di background.");
+                    ControlResponse {
+                        ok: true,
+                        message: "Proses instalasi RustDesk sedang berjalan di background.".to_string(),
+                        locked_until_secs: 0,
+                        status: Some(self.build_status()),
+                        update_status: None,
+                    }
                 }
             }
             "uninstall" => {
@@ -265,6 +352,7 @@ impl ControlIpcContext {
                     message: "Watchdog dihapus, SDDL dibuka, service dihentikan & dihapus dari Windows SCM.".to_string(),
                     locked_until_secs: 0,
                     status: None,
+                    update_status: None,
                 }
             }
             other => ControlResponse {
@@ -272,6 +360,7 @@ impl ControlIpcContext {
                 message: format!("Aksi IPC tidak dikenal: '{}'", other),
                 locked_until_secs: 0,
                 status: None,
+                update_status: None,
             },
         }
     }
@@ -374,6 +463,7 @@ fn run_pipe_server_loop(ctx: Arc<ControlIpcContext>) {
                             message: format!("Format JSON IPC tidak valid: {}", e),
                             locked_until_secs: 0,
                             status: None,
+                            update_status: None,
                         },
                     };
 
@@ -409,5 +499,195 @@ mod tests {
         limiter.record_success();
         assert_eq!(limiter.check_locked_remaining(), None);
         assert_eq!(limiter.record_failure(), 0);
+    }
+
+    fn build_test_ipc_ctx(
+        server_url: &str,
+        rt_handle: tokio::runtime::Handle,
+        last_rd_cfg: Option<RustDeskServerConfig>,
+    ) -> ControlIpcContext {
+        let server_cfg = ServerConfig {
+            url: server_url.to_string(),
+            agent_key: "test-key".to_string(),
+            logs_url: None,
+            flusher_interval_secs: 60,
+            batch_size: 100,
+            request_timeout_secs: 5,
+        };
+        let updater = Arc::new(OtaUpdater::new(
+            server_cfg.clone(),
+            "TEST-UUID-1234".to_string(),
+            3600,
+        ));
+        ControlIpcContext {
+            machine_uuid: "TEST-UUID-1234".to_string(),
+            server_url: server_url.to_string(),
+            server_cfg,
+            stop_signal: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
+            exit_code: Arc::new(AtomicU32::new(0)),
+            updater,
+            last_rustdesk_config: Arc::new(RwLock::new(last_rd_cfg)),
+            rustdesk_installing: Arc::new(AtomicBool::new(false)),
+            runtime_handle: rt_handle,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+        }
+    }
+
+    #[test]
+    fn test_force_update_and_install_rustdesk_require_valid_password() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = build_test_ipc_ctx(
+            "http://127.0.0.1:1/network/api/telemetry/push/",
+            rt.handle().clone(),
+            None,
+        );
+        let valid_hash = hardening::hash_admin_password("SuperSecret#2026");
+
+        for action in ["force_update", "install_rustdesk"] {
+            let req = ControlRequest {
+                action: action.to_string(),
+                password: "WrongPassword!".to_string(),
+            };
+            let resp = ctx.handle_request_with_hash(&req, Some(valid_hash.clone()));
+            assert!(!resp.ok, "Aksi '{}' wajib menolak password salah", action);
+            assert!(resp.update_status.is_none());
+        }
+    }
+
+    #[test]
+    fn test_force_update_returns_updating_up_to_date_and_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let valid_pw = "SuperSecret#2026";
+        let valid_hash = hardening::hash_admin_password(valid_pw);
+
+        // 1. Status "updating" ketika proses OTA sudah sedang berjalan
+        let ctx_busy = build_test_ipc_ctx(
+            "http://127.0.0.1:1/network/api/telemetry/push/",
+            rt.handle().clone(),
+            None,
+        );
+        ctx_busy.updater.set_updating_for_test(true);
+        let resp_updating = ctx_busy.handle_request_with_hash(
+            &ControlRequest {
+                action: "force_update".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash.clone()),
+        );
+        assert!(resp_updating.ok);
+        assert_eq!(resp_updating.update_status.as_deref(), Some("updating"));
+        let json_updating = serde_json::to_string(&resp_updating).unwrap();
+        assert!(json_updating.contains("\"update_status\":\"updating\""));
+        ctx_busy.updater.set_updating_for_test(false);
+
+        // 2. Status "error" ketika server tidak dapat dijangkau
+        let resp_err = ctx_busy.handle_request_with_hash(
+            &ControlRequest {
+                action: "force_update".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash.clone()),
+        );
+        assert!(!resp_err.ok);
+        assert_eq!(resp_err.update_status.as_deref(), Some("error"));
+
+        // 3. Status "up_to_date" dari mock HTTP server lokal yang merespons {"has_release": false}
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"has_release":false}"#;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let mock_url = format!("http://{}/network/api/telemetry/push/", addr);
+        let ctx_ok = build_test_ipc_ctx(&mock_url, rt.handle().clone(), None);
+        let resp_up_to_date = ctx_ok.handle_request_with_hash(
+            &ControlRequest {
+                action: "force_update".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash),
+        );
+        assert!(resp_up_to_date.ok);
+        assert_eq!(resp_up_to_date.update_status.as_deref(), Some("up_to_date"));
+        let json_up_to_date = serde_json::to_string(&resp_up_to_date).unwrap();
+        assert!(json_up_to_date.contains("\"update_status\":\"up_to_date\""));
+    }
+
+    #[test]
+    fn test_install_rustdesk_ipc_action_states() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let valid_pw = "SuperSecret#2026";
+        let valid_hash = hardening::hash_admin_password(valid_pw);
+
+        // 1. Belum ada konfigurasi server terakhir -> gagal dengan pesan jelas
+        let ctx_no_cfg = build_test_ipc_ctx(
+            "http://127.0.0.1:1/network/api/telemetry/push/",
+            rt.handle().clone(),
+            None,
+        );
+        let resp_no_cfg = ctx_no_cfg.handle_request_with_hash(
+            &ControlRequest {
+                action: "install_rustdesk".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash.clone()),
+        );
+        assert!(!resp_no_cfg.ok);
+        assert!(resp_no_cfg.message.contains("belum tersedia"));
+
+        // 2. Konfigurasi tersedia & sedang berjalan -> idempoten (anti double-install)
+        let sample_rd = RustDeskServerConfig {
+            enabled: true,
+            id_server: "remote.example.test".to_string(),
+            relay_server: "remote.example.test".to_string(),
+            public_key: "PUBKEY==".to_string(),
+            default_policy: "attended".to_string(),
+            remote_policy: "attended".to_string(),
+            unattended_password: String::new(),
+            harden_rustdesk_service: false,
+            installer_download_url: String::new(),
+            installer_sha256: String::new(),
+        };
+        let ctx_with_cfg = build_test_ipc_ctx(
+            "http://127.0.0.1:1/network/api/telemetry/push/",
+            rt.handle().clone(),
+            Some(sample_rd),
+        );
+        ctx_with_cfg.rustdesk_installing.store(true, Ordering::SeqCst);
+        let resp_running = ctx_with_cfg.handle_request_with_hash(
+            &ControlRequest {
+                action: "install_rustdesk".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash.clone()),
+        );
+        assert!(resp_running.ok);
+        assert!(resp_running.message.contains("sedang berjalan"));
+
+        // 3. Konfigurasi tersedia & idle -> langsung memicu secara asynchronous
+        ctx_with_cfg.rustdesk_installing.store(false, Ordering::SeqCst);
+        let resp_started = ctx_with_cfg.handle_request_with_hash(
+            &ControlRequest {
+                action: "install_rustdesk".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(valid_hash),
+        );
+        assert!(resp_started.ok);
+        assert!(resp_started.message.contains("asynchronous"));
     }
 }

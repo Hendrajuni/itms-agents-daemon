@@ -10,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -719,6 +720,33 @@ pub async fn install_rustdesk_silent(
     info!("Instalasi & auto-konfigurasi RustDesk selesai. ID akan dilaporkan pada heartbeat berikutnya.");
 
     Ok(())
+}
+
+/// Memicu handler `INSTALL_RUSTDESK` (`install_rustdesk_silent`) secara asynchronous di background
+/// dengan proteksi anti-double-install (`AtomicBool`).
+/// Mengembalikan `true` jika task instalasi baru berhasil dijadwalkan, atau `false` jika instalasi
+/// sebelumnya masih berjalan.
+pub fn spawn_install_rustdesk_async(
+    runtime_handle: &tokio::runtime::Handle,
+    installing_flag: Arc<AtomicBool>,
+    server_cfg: ServerConfig,
+    machine_uuid: String,
+    cfg: RustDeskServerConfig,
+) -> bool {
+    if installing_flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+
+    runtime_handle.spawn(async move {
+        if let Err(e) = install_rustdesk_silent(server_cfg, machine_uuid, cfg).await {
+            error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
+        }
+        installing_flag.store(false, Ordering::SeqCst);
+    });
+    true
 }
 
 #[cfg(test)]
