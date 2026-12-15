@@ -26,6 +26,8 @@ struct ControlRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AgentControlStatus {
     version: String,
+    #[serde(default)]
+    agent_arch: String,
     service_state: String,
     sddl_locked: bool,
     watchdog_active: bool,

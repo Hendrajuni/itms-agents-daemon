@@ -1,0 +1,2 @@
+68fdf99ec2aa58b616586c0f1322b92e10dd7fdd12269c5f46b5c0905eafc7e4  itms-agents-daemon-v0.7.0-x64.exe
+7d082f054b9414209dc2b6699fca68b4d860dcb3225c795e427fc5ef86f722a3  itms-agents-daemon-v0.7.0-x86.exe

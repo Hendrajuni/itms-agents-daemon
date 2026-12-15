@@ -1,6 +1,8 @@
 use crate::config::ServerConfig;
 use crate::hardening;
-use crate::updater::{compute_file_sha256, resolve_download_url};
+use crate::updater::{
+    compute_file_sha256, current_agent_arch, resolve_download_url, verify_response_sha256_header,
+};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -599,6 +601,20 @@ fn run_silent_installer_blocking(installer_path: &Path) -> Result<(), String> {
     }
 }
 
+/// Membangun HTTP headers untuk request download installer RustDesk (termasuk `X-Agent-Arch`).
+pub fn build_installer_headers(server_cfg: &ServerConfig, machine_uuid: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(key_val) = HeaderValue::from_str(&server_cfg.agent_key) {
+        headers.insert("X-ITMS-Agent-Key", key_val.clone());
+        headers.insert("X-ITMS-Agent-Token", key_val);
+    }
+    if let Ok(uuid_val) = HeaderValue::from_str(machine_uuid) {
+        headers.insert("X-Machine-UUID", uuid_val);
+    }
+    headers.insert("X-Agent-Arch", HeaderValue::from_static(current_agent_arch()));
+    headers
+}
+
 /// Fase 2A: Controlled Silent Install RustDesk (`INSTALL_RUSTDESK`).
 /// - Jika sudah terpasang, langsung menerapkan `apply_rustdesk_config`.
 /// - Mengunduh installer via HTTPS (support path relatif + auth headers), verifikasi SHA-256 100%,
@@ -636,14 +652,7 @@ pub async fn install_rustdesk_silent(
         .build()
         .map_err(|e| format!("Gagal membangun HTTP client: {}", e))?;
 
-    let mut headers = HeaderMap::new();
-    if let Ok(key_val) = HeaderValue::from_str(&server_cfg.agent_key) {
-        headers.insert("X-ITMS-Agent-Key", key_val.clone());
-        headers.insert("X-ITMS-Agent-Token", key_val);
-    }
-    if let Ok(uuid_val) = HeaderValue::from_str(&machine_uuid) {
-        headers.insert("X-Machine-UUID", uuid_val);
-    }
+    let headers = build_installer_headers(&server_cfg, &machine_uuid);
 
     let res = client
         .get(&full_dl_url)
@@ -657,6 +666,11 @@ pub async fn install_rustdesk_silent(
             "Download installer RustDesk gagal: HTTP {}",
             res.status()
         ));
+    }
+
+    if let Err(e) = verify_response_sha256_header(res.headers(), &expected_sha) {
+        error!("INSTALL_RUSTDESK ABORT: {}", e);
+        return Err(e);
     }
 
     let bytes = res
@@ -996,5 +1010,30 @@ verification-method = 'use-temporary-password'
         let computed = compute_file_sha256(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
         assert_eq!(validate_sha256_hex(&computed), Some(computed));
+    }
+
+    #[test]
+    fn test_rustdesk_installer_headers_include_x_agent_arch() {
+        let server_cfg = ServerConfig {
+            url: "https://itms.example.test/network/api/telemetry/push/".to_string(),
+            agent_key: "rd-agent-key".to_string(),
+            logs_url: None,
+            flusher_interval_secs: 60,
+            batch_size: 100,
+            request_timeout_secs: 15,
+        };
+        let headers = build_installer_headers(&server_cfg, "UUID-RD-TEST");
+        assert_eq!(
+            headers.get("X-Agent-Arch").and_then(|v| v.to_str().ok()),
+            Some(std::env::consts::ARCH)
+        );
+        assert_eq!(
+            headers.get("X-ITMS-Agent-Key").and_then(|v| v.to_str().ok()),
+            Some("rd-agent-key")
+        );
+        assert_eq!(
+            headers.get("X-Machine-UUID").and_then(|v| v.to_str().ok()),
+            Some("UUID-RD-TEST")
+        );
     }
 }

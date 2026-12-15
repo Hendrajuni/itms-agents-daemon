@@ -42,6 +42,8 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentControlStatus {
     pub version: String,
+    #[serde(default)]
+    pub agent_arch: String,
     pub service_state: String,
     pub sddl_locked: bool,
     pub watchdog_active: bool,
@@ -117,7 +119,7 @@ pub struct ControlIpcContext {
     pub last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
     pub rustdesk_installing: Arc<AtomicBool>,
     pub runtime_handle: tokio::runtime::Handle,
-    pub rate_limiter: Mutex<AuthRateLimiter>,
+    pub rate_limiter: Arc<Mutex<AuthRateLimiter>>,
 }
 
 impl ControlIpcContext {
@@ -127,6 +129,7 @@ impl ControlIpcContext {
             .unwrap_or_default();
         AgentControlStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_arch: std::env::consts::ARCH.to_string(),
             service_state: hardening::query_service_state(),
             sddl_locked: hardening::is_sddl_locked(),
             watchdog_active: hardening::is_watchdog_active(),
@@ -530,7 +533,7 @@ mod tests {
             last_rustdesk_config: Arc::new(RwLock::new(last_rd_cfg)),
             rustdesk_installing: Arc::new(AtomicBool::new(false)),
             runtime_handle: rt_handle,
-            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            rate_limiter: Arc::new(Mutex::new(AuthRateLimiter::default())),
         }
     }
 
@@ -689,5 +692,18 @@ mod tests {
         );
         assert!(resp_started.ok);
         assert!(resp_started.message.contains("asynchronous"));
+
+        // 4. Status menyertakan agent_arch sesuai std::env::consts::ARCH
+        let resp_status = ctx_with_cfg.handle_request_with_hash(
+            &ControlRequest {
+                action: "status".to_string(),
+                password: valid_pw.to_string(),
+            },
+            Some(hardening::hash_admin_password(valid_pw)),
+        );
+        assert!(resp_status.ok);
+        let st = resp_status.status.expect("status harus ada");
+        assert_eq!(st.agent_arch, std::env::consts::ARCH);
+        assert_eq!(st.version, env!("CARGO_PKG_VERSION"));
     }
 }

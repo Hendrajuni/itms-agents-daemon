@@ -108,6 +108,7 @@ pub struct TelemetryFlusher {
     rustdesk_installing: Arc<AtomicBool>,
     last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
     screenshot_capturing: Arc<AtomicBool>,
+    server_connected: Arc<AtomicBool>,
 }
 
 impl TelemetryFlusher {
@@ -117,6 +118,7 @@ impl TelemetryFlusher {
         storage: Arc<TelemetryStorage>,
         rustdesk_installing: Arc<AtomicBool>,
         last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
+        server_connected: Arc<AtomicBool>,
     ) -> Self {
         let timeout = Duration::from_secs(server_cfg.request_timeout_secs);
         let client = reqwest::Client::builder()
@@ -134,6 +136,7 @@ impl TelemetryFlusher {
             rustdesk_installing,
             last_rustdesk_config,
             screenshot_capturing: Arc::new(AtomicBool::new(false)),
+            server_connected,
         }
     }
 
@@ -268,13 +271,21 @@ impl TelemetryFlusher {
             info!("Mengirim batch {} aktivitas telemetri ke {}...", count, self.server_cfg.url);
         }
 
-        let res = self.client.post(&self.server_cfg.url)
+        let res = match self.client.post(&self.server_cfg.url)
             .headers(headers)
             .json(&payload)
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.server_connected.store(false, Ordering::Relaxed);
+                return Err(e.into());
+            }
+        };
 
         if res.status().is_success() {
+            self.server_connected.store(true, Ordering::Relaxed);
             let status_code = res.status().as_u16();
             let resp_text = res.text().await.unwrap_or_default();
 
@@ -380,6 +391,7 @@ impl TelemetryFlusher {
             }
             Ok(count + visits_count)
         } else {
+            self.server_connected.store(false, Ordering::Relaxed);
             let status = res.status();
             let body = res.text().await.unwrap_or_default();
             error!("Server menolak pengiriman telemetri (HTTP {}): {}", status, body);
@@ -455,6 +467,7 @@ impl TelemetryFlusher {
             }
             Ok(count)
         } else {
+            self.server_connected.store(false, Ordering::Relaxed);
             let status = res.status();
             let body = res.text().await.unwrap_or_default();
             warn!("Server menolak pengiriman event log (HTTP {}): {}", status, body);

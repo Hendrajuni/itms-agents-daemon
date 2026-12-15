@@ -1,8 +1,8 @@
 # ITMS Endpoint Agent Daemon (Windows)
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
-[![Target Platform](https://img.shields.io/badge/platform-Windows%20x86__64-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.6.3-brightgreen.svg)](releases/v0.6.3/)
+[![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
+[![Release Version](https://img.shields.io/badge/release-v0.7.0-brightgreen.svg)](releases/v0.7.0/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,15 @@
 
 ## 🌟 Fitur Utama
 
+* **🧩 Multi-Arch (`x64` & `x86`), Dual Named Pipe `ITMSAgentUser`, OS/Portable Lockdown & Quick Fix (v0.7.0):**
+  * **Multi-Arch Support (`x86_64` & `x86` Windows 10 32-bit):** Kompilasi dual target (`x86_64-pc-windows-gnu` & `i686-pc-windows-gnu`), pengiriman header `X-Agent-Arch` pada OTA Updater (`latest-release` & download binary) serta RustDesk Installer dengan verifikasi ketat `X-ITMS-SHA256`, dan ekspos field `agent_arch` pada status `\\.\pipe\ITMSAgentControl`.
+  * **Upgrade Browser Policy (Chrome, Edge & Firefox):** Menambahkan `BrowserGuestModeEnabled=0`, `AllowDeletingBrowserHistory=0`, `ExtensionInstallBlocklist` (`"1"="*"`) untuk Chrome & Edge, serta kebijakan penuh Mozilla Firefox (`DisablePrivateBrowsing=1`, `BlockAboutAddons=1`, `BlockAboutConfig=1`, `DNSOverHTTPS\Enabled=0`, `ExtensionSettings` blocked) yang dikontrol flag `[policy] block_browser_extensions`.
+  * **Per-User OS & Portable App Lockdown (`HKEY_USERS\<SID>`):** Diterapkan aman hanya pada SID user interaktif non-SYSTEM (`enforce_user_lockdown`, default `false`) — `DisableRegistryTools=1`, `DisableCMD=2` (script `.bat` sistem tetap berjalan), `DisallowRun=1` (`blocked_portable_exes`), lengkap dengan **IT Temporary Unlock** (5–120 menit + **Auto Re-Lock** otomatis) dan `relock_tools` instan.
+  * **Dual Named Pipe `\\.\pipe\ITMSAgentUser` (`src/user_ipc.rs`):** Pipe terpisah khusus `itms-agent-tray.exe` dengan DACL `Authenticated Users (S-1-5-11)`, *Zero Secret Leak*, dan whitelist ketat 5 aksi: `get_public_info`, `submit_call_it` (dengan metadata terverifikasi ke `POST /network/api/agent/call-it/`), `run_quick_fix` (`restart_spooler` & `flush_dns_renew`, cooldown 30 detik), `temp_unlock_tools` (verifikasi `security.dat` + shared `AuthRateLimiter`), dan `relock_tools`.
+* **⚡ Named Pipe IPC On-Demand Actions (`force_update` & `install_rustdesk`) (v0.6.4):**
+  * Memperluas Named Pipe `\\.\pipe\ITMSAgentControl` (tetap wajib lolos verifikasi Tamper Protection Password & anti brute-force):
+  * **`"force_update"`:** Langsung memicu pengecekan & eksekusi OTA Auto-Updater (`updater.rs`) tanpa menunggu timer interval, mengembalikan JSON status `update_status` (`"updating"` / `"up_to_date"` / `"error"`).
+  * **`"install_rustdesk"`:** Langsung memicu handler `INSTALL_RUSTDESK` (`remote_support.rs`) secara *asynchronous* di background menggunakan konfigurasi server terakhir dari siklus heartbeat (dengan proteksi anti-double-install).
 * **📸 On-Demand Desktop Forensic Screenshot (`CAPTURE_SCREENSHOT`) & RustDesk Unattended Hardening (v0.6.3):**
   * **Session 0 Isolation Bridge (`src/screenshot.rs`):** Saat menerima `remote_command = "CAPTURE_SCREENSHOT"`, service `LocalSystem` mendeteksi sesi konsol aktif (`WTSGetActiveConsoleSessionId` + `WTSActive` + `WTSUserName`), meluncurkan child process kilat `itms-agents-daemon.exe --capture-screen <tmp>` di sesi user via `WTSQueryUserToken` + `CreateProcessAsUserW` (`winsta0\default`, `CREATE_NO_WINDOW`, timeout 10 detik), melewati otomatis saat Lock Screen / Screensaver / frame hitam, lalu menangkap layar via GDI `BitBlt` (DPI-aware), resize maks `1280px`, kompres JPEG quality 70, dan unggah ke `POST /network/api/telemetry/screenshot/` (menghormati HTTP `403` Privacy Guard tanpa retry).
   * **RustDesk `unattended` vs `attended` & Central Permanent Password:** Menyelaraskan `approve-mode` (`password` vs `click`) dan `verification-method` (`use-permanent-password` vs `use-temporary-password`), serta menerapkan `unattended_password` secara idempoten lewat SHA-256 cache (`C:\ProgramData\ITMS\rustdesk_pwd.hash`) via `rustdesk.exe --password` dari `LocalSystem`.
@@ -64,7 +73,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.6.3/`](releases/v0.6.3/) / [`releases/latest/`](releases/latest/).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.0/`](releases/v0.7.0/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -97,7 +106,10 @@ level = "info"
 
 [policy]
 enforce_browser_policy = true
+block_browser_extensions = true
 browser_history_interval_secs = 120
+enforce_user_lockdown = false
+blocked_portable_exes = ["powershell.exe", "powershell_ise.exe", "pwsh.exe", "opera.exe", "brave.exe", "tor.exe"]
 
 [updater]
 enabled = true
@@ -129,14 +141,13 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.6.3/                 # Arsip rilis v0.6.3 (ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   ├── v0.6.2/                 # Arsip rilis v0.6.2
-│   └── latest/                 # Salinan rilis terbaru (v0.6.3)
+│   ├── v0.7.0/                 # Arsip rilis v0.7.0 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.7.0)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)
 │   ├── browser_history.rs      # Safe Chrome/Edge SQLite History scanner & watermark
-│   ├── browser_policy.rs       # HKLM Enterprise Browser Policy enforcer (DoH=off, no Incognito)
+│   ├── browser_policy.rs       # HKLM Browser Policy (Chrome/Edge/Firefox) & HKU Per-User Lockdown + Auto Re-Lock
 │   ├── classifier.rs           # Domain normalizer & FQDN classifier
 │   ├── config.rs               # TOML configuration loader, policy, updater & [security] settings
 │   ├── control_ipc.rs          # Named Pipe IPC server (\\.\pipe\ITMSAgentControl) + anti brute-force
@@ -154,7 +165,8 @@ itms-agents-daemon/
 │   ├── spec.rs                 # Hardware & OS specification extractor
 │   ├── storage.rs              # SQLite FIFO queue, browser visits queue & watermarks
 │   ├── traffic.rs              # Network traffic & DNS resolution aggregator
-│   ├── updater.rs              # Zero-Brick OTA Auto-Updater (SHA-256 + smoke test + atomic swap)
+│   ├── updater.rs              # Zero-Brick OTA Auto-Updater (SHA-256 + X-Agent-Arch + smoke test + atomic swap)
+│   ├── user_ipc.rs             # Dual Named Pipe server (\\.\pipe\ITMSAgentUser) untuk Tray App, Call IT & Quick Fix
 │   └── window_tracker.rs       # Foreground window title & user idle tracker
 ├── Cargo.toml                  # Rust dependencies & LTO profile configuration
 └── README.md                   # Dokumentasi repositori

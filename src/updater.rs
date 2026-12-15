@@ -23,6 +23,35 @@ pub struct LatestReleaseResponse {
     pub download_url: Option<String>,
 }
 
+/// Mengembalikan arsitektur CPU target kompilasi agent (`"x86_64"` atau `"x86"`).
+pub fn current_agent_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Memverifikasi header opsional `X-ITMS-SHA256` dari respons download terhadap `expected_sha`.
+pub fn verify_response_sha256_header(
+    headers: &HeaderMap,
+    expected_sha: &str,
+) -> Result<(), String> {
+    if let Some(val) = headers.get("X-ITMS-SHA256") {
+        let header_sha = val
+            .to_str()
+            .map_err(|_| "Header X-ITMS-SHA256 tidak valid (non-ASCII)".to_string())?
+            .trim()
+            .to_lowercase();
+        if header_sha.len() != 64 || !header_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Header X-ITMS-SHA256 tidak valid (harus 64 karakter hex)".to_string());
+        }
+        if header_sha != expected_sha.trim().to_lowercase() {
+            return Err(format!(
+                "Header X-ITMS-SHA256 tidak cocok dengan manifest (header={}, manifest={})",
+                header_sha, expected_sha
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parsing SemVer "v0.4.1" / "0.4.1" menjadi tuple (major, minor, patch)
 pub fn parse_semver(version: &str) -> (u64, u64, u64) {
     let cleaned = version
@@ -269,7 +298,7 @@ impl OtaUpdater {
         info!("OTA Auto-Updater dihentikan.");
     }
 
-    fn build_headers(&self) -> HeaderMap {
+    pub fn build_headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Ok(key_val) = HeaderValue::from_str(&self.server_cfg.agent_key) {
             headers.insert("X-ITMS-Agent-Key", key_val.clone());
@@ -278,6 +307,7 @@ impl OtaUpdater {
         if let Ok(uuid_val) = HeaderValue::from_str(&self.machine_uuid) {
             headers.insert("X-Machine-UUID", uuid_val);
         }
+        headers.insert("X-Agent-Arch", HeaderValue::from_static(current_agent_arch()));
         headers
     }
 
@@ -348,6 +378,10 @@ impl OtaUpdater {
             .await?;
         if !dl_res.status().is_success() {
             return Err(format!("Download binary gagal: HTTP {}", dl_res.status()).into());
+        }
+        if let Err(e) = verify_response_sha256_header(dl_res.headers(), &expected_sha) {
+            error!("OTA ABORT: {}", e);
+            return Err(e.into());
         }
         let bytes = dl_res.bytes().await?;
         {
@@ -465,5 +499,56 @@ mod tests {
             sha,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn test_ota_headers_include_x_agent_arch_and_verify_sha256_header() {
+        let server_cfg = ServerConfig {
+            url: "https://itms.domain.com/network/api/telemetry/push/".to_string(),
+            agent_key: "agent-key-123".to_string(),
+            logs_url: None,
+            flusher_interval_secs: 60,
+            batch_size: 100,
+            request_timeout_secs: 15,
+        };
+        let updater = OtaUpdater::new(server_cfg, "UUID-ARCH-TEST".to_string(), 3600);
+        let headers = updater.build_headers();
+
+        assert_eq!(
+            headers.get("X-Agent-Arch").and_then(|v| v.to_str().ok()),
+            Some(std::env::consts::ARCH)
+        );
+        assert_eq!(
+            headers.get("X-ITMS-Agent-Key").and_then(|v| v.to_str().ok()),
+            Some("agent-key-123")
+        );
+        assert_eq!(
+            headers.get("X-Machine-UUID").and_then(|v| v.to_str().ok()),
+            Some("UUID-ARCH-TEST")
+        );
+
+        // Verifikasi header X-ITMS-SHA256 ketat
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert("X-ITMS-SHA256", HeaderValue::from_static(expected));
+        assert!(verify_response_sha256_header(&ok_headers, expected).is_ok());
+
+        // Header tidak ada -> tetap Ok (fallback ke verifikasi body vs manifest)
+        assert!(verify_response_sha256_header(&HeaderMap::new(), expected).is_ok());
+
+        // Header mismatch -> wajib Err
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            "X-ITMS-SHA256",
+            HeaderValue::from_static(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        );
+        assert!(verify_response_sha256_header(&bad_headers, expected).is_err());
+
+        // Header invalid format -> wajib Err
+        let mut invalid_headers = HeaderMap::new();
+        invalid_headers.insert("X-ITMS-SHA256", HeaderValue::from_static("not-a-sha256"));
+        assert!(verify_response_sha256_header(&invalid_headers, expected).is_err());
     }
 }

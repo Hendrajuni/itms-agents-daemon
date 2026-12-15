@@ -38,10 +38,16 @@ level = "info"
 # override_hostname = "komputer-monitoring"
 
 [policy]
-# Terapkan HKLM Enterprise Browser Policy (DoH=off & nonaktifkan Incognito/InPrivate Chrome & Edge)
+# Terapkan HKLM Enterprise Browser Policy (Chrome, Edge, Firefox: DoH=off, Incognito/Guest/History/Extensions)
 enforce_browser_policy = true
+# Blokir instalasi ekstensi browser liar di Chrome, Edge, dan Firefox
+block_browser_extensions = true
 # Interval pemindaian riwayat browser Chrome/Edge (detik)
 browser_history_interval_secs = 120
+# Lockdown per-user (HKU\<SID>): DisableRegistryTools, DisableCMD=2, DisallowRun portable apps (default false)
+enforce_user_lockdown = false
+# Daftar executable yang diblokir untuk user interaktif saat enforce_user_lockdown = true
+blocked_portable_exes = ["powershell.exe", "powershell_ise.exe", "pwsh.exe", "opera.exe", "brave.exe", "tor.exe"]
 
 [updater]
 # Aktifkan OTA Auto-Update otomatis via HTTPS port 443 (SHA-256 + Smoke Test + Atomic Swap)

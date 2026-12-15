@@ -17,6 +17,7 @@ mod spec;
 mod storage;
 pub mod traffic;
 mod updater;
+mod user_ipc;
 mod window_tracker;
 
 use browser_history::BrowserHistoryScanner;
@@ -165,10 +166,13 @@ pub async fn run_daemon_loops(
     let cfg = AgentConfig::load_or_default();
     info!("Konfigurasi berhasil dimuat. Target server: {}", cfg.server.url);
 
-    // Terapkan Enterprise Browser Policy (HKLM: DoH=off, disable Incognito/InPrivate Chrome & Edge)
+    // Terapkan Enterprise Browser Policy (HKLM: Chrome, Edge, Firefox)
     if cfg.policy.enforce_browser_policy {
-        browser_policy::enforce_enterprise_browser_policies();
+        browser_policy::enforce_enterprise_browser_policies(&cfg.policy);
     }
+
+    // Inisialisasi & terapkan Per-User OS/Portable Lockdown (HKU\<SID> non-SYSTEM) jika diaktifkan
+    browser_policy::init_user_lockdown(&cfg.policy);
 
     let storage = match TelemetryStorage::new(&cfg.storage.db_path, cfg.storage.max_db_size_mb) {
         Ok(s) => Arc::new(s),
@@ -198,8 +202,12 @@ pub async fn run_daemon_loops(
     ));
     let rustdesk_installing = Arc::new(AtomicBool::new(false));
     let last_rustdesk_config = Arc::new(std::sync::RwLock::new(None));
+    let server_connected = Arc::new(AtomicBool::new(false));
+    let shared_rate_limiter = Arc::new(std::sync::Mutex::new(control_ipc::AuthRateLimiter::default()));
 
-    // 0. Jalankan Named Pipe Admin Control Server (\\.\pipe\ITMSAgentControl)
+    // 0. Jalankan Dual Named Pipe Servers:
+    //    - \\.\pipe\ITMSAgentControl (Admin-only)
+    //    - \\.\pipe\ITMSAgentUser    (Authenticated Users S-1-5-11 untuk itms-agent-tray.exe)
     if enable_control_ipc {
         let ipc_ctx = Arc::new(control_ipc::ControlIpcContext {
             machine_uuid: identity.machine_uuid.clone(),
@@ -212,9 +220,24 @@ pub async fn run_daemon_loops(
             last_rustdesk_config: last_rustdesk_config.clone(),
             rustdesk_installing: rustdesk_installing.clone(),
             runtime_handle: tokio::runtime::Handle::current(),
-            rate_limiter: std::sync::Mutex::new(control_ipc::AuthRateLimiter::default()),
+            rate_limiter: shared_rate_limiter.clone(),
         });
         control_ipc::spawn_control_ipc_server(ipc_ctx);
+
+        let os_info = spec::SpecCollector::fetch_os_info_summary();
+        let user_ctx = Arc::new(user_ipc::UserIpcContext::new(
+            identity.machine_uuid.clone(),
+            effective_hostname.to_string(),
+            effective_ip.to_string(),
+            effective_mac.to_string(),
+            os_info,
+            cfg.server.clone(),
+            server_connected.clone(),
+            stop_signal.clone(),
+            tokio::runtime::Handle::current(),
+            shared_rate_limiter.clone(),
+        ));
+        user_ipc::spawn_user_ipc_server(user_ctx);
     }
 
     // Inisialisasi In-Memory DNS Cache & Traffic Aggregator
@@ -271,6 +294,11 @@ pub async fn run_daemon_loops(
             }
 
             loop_count = loop_count.wrapping_add(1);
+
+            // Sinkronkan per-user lockdown tiap 60 detik (6 iterasi x 10s) agar user baru login ikut terproteksi
+            if loop_count % 6 == 0 {
+                browser_policy::sync_user_lockdown_if_active();
+            }
 
             // Bersihkan DNS cache yang expired setiap 5 menit (30 iterasi x 10s)
             if loop_count % 30 == 0 {
@@ -352,6 +380,7 @@ pub async fn run_daemon_loops(
         storage.clone(),
         rustdesk_installing.clone(),
         last_rustdesk_config.clone(),
+        server_connected.clone(),
     );
     let flusher_interval = Duration::from_secs(cfg.server.flusher_interval_secs);
     let stop_flusher = stop_signal.clone();

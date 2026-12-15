@@ -127,6 +127,12 @@ impl SpecCollector {
         (manufacturer, model, "UNKNOWN".to_string())
     }
 
+    /// Ringkasan singkat informasi OS untuk metadata Call IT (e.g. `"Windows 10 Pro 22H2 (Build 19045) (x86_64)"`)
+    pub fn fetch_os_info_summary() -> String {
+        let (os_name, os_version, os_arch) = Self::fetch_os_info();
+        format!("{} {} ({})", os_name, os_version, os_arch)
+    }
+
     /// Ekstraksi detail versi OS
     fn fetch_os_info() -> (String, String, String) {
         let os_arch = std::env::consts::ARCH.to_string();

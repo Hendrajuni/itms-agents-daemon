@@ -30,6 +30,12 @@ pub struct PolicyConfig {
     pub enforce_browser_policy: bool,
     #[serde(default = "default_browser_history_interval")]
     pub browser_history_interval_secs: u64,
+    #[serde(default = "default_block_browser_extensions")]
+    pub block_browser_extensions: bool,
+    #[serde(default = "default_enforce_user_lockdown")]
+    pub enforce_user_lockdown: bool,
+    #[serde(default = "default_blocked_portable_exes")]
+    pub blocked_portable_exes: Vec<String>,
 }
 
 impl Default for PolicyConfig {
@@ -37,6 +43,9 @@ impl Default for PolicyConfig {
         Self {
             enforce_browser_policy: default_enforce_browser_policy(),
             browser_history_interval_secs: default_browser_history_interval(),
+            block_browser_extensions: default_block_browser_extensions(),
+            enforce_user_lockdown: default_enforce_user_lockdown(),
+            blocked_portable_exes: default_blocked_portable_exes(),
         }
     }
 }
@@ -105,6 +114,19 @@ impl ServerConfig {
             format!("{}/network/api/agent/latest-release/", self.url)
         }
     }
+
+    pub fn get_call_it_url(&self) -> String {
+        if self.url.contains("/network/api/telemetry/push/") {
+            self.url.replace(
+                "/network/api/telemetry/push/",
+                "/network/api/agent/call-it/",
+            )
+        } else if self.url.ends_with('/') {
+            format!("{}network/api/agent/call-it/", self.url)
+        } else {
+            format!("{}/network/api/agent/call-it/", self.url)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +161,18 @@ fn default_max_db_size() -> u64 { 50 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_enforce_browser_policy() -> bool { true }
 fn default_browser_history_interval() -> u64 { 120 }
+fn default_block_browser_extensions() -> bool { true }
+fn default_enforce_user_lockdown() -> bool { false }
+fn default_blocked_portable_exes() -> Vec<String> {
+    vec![
+        "powershell.exe".to_string(),
+        "powershell_ise.exe".to_string(),
+        "pwsh.exe".to_string(),
+        "opera.exe".to_string(),
+        "brave.exe".to_string(),
+        "tor.exe".to_string(),
+    ]
+}
 fn default_updater_enabled() -> bool { true }
 fn default_updater_interval() -> u64 { 3600 }
 
@@ -216,5 +250,48 @@ impl AgentConfig {
         }
 
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_policy_config_backward_compatibility_and_defaults() {
+        let old_toml = r#"
+[server]
+url = "https://itms.domain.com/network/api/telemetry/push/"
+agent_key = "key-123"
+
+[tracker]
+window_sampling_secs = 3
+
+[storage]
+db_path = "C:\\ProgramData\\ITMS\\buffer\\telemetry_queue.db"
+
+[logging]
+level = "info"
+
+[policy]
+enforce_browser_policy = true
+browser_history_interval_secs = 120
+"#;
+        let parsed: AgentConfig = toml::from_str(old_toml).expect("agent.toml lama wajib kompatibel");
+        assert!(parsed.policy.enforce_browser_policy);
+        assert!(parsed.policy.block_browser_extensions);
+        assert!(!parsed.policy.enforce_user_lockdown);
+        assert!(parsed
+            .policy
+            .blocked_portable_exes
+            .contains(&"powershell.exe".to_string()));
+        assert!(parsed
+            .policy
+            .blocked_portable_exes
+            .contains(&"tor.exe".to_string()));
+        assert_eq!(
+            parsed.server.get_call_it_url(),
+            "https://itms.domain.com/network/api/agent/call-it/"
+        );
     }
 }
