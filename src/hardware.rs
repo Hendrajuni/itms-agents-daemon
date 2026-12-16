@@ -1,7 +1,222 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
+use std::fs;
 use std::net::UdpSocket;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::System;
-use tracing::warn;
+use tracing::{info, warn};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const PERSISTENT_UUID_PATH: &str = r"C:\ProgramData\ITMS\machine_uuid.txt";
+
+/// Daftar SMBIOS/BIOS UUID placeholder generik pabrik yang sering duplikat di banyak motherboard OEM/rakitan.
+const GENERIC_SMBIOS_UUIDS: &[&str] = &[
+    "03000200-0400-0500-0006-000700080009",
+    "00020003-0004-0005-0006-000700080009",
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "11111111-1111-1111-1111-111111111111",
+    "12345678-1234-1234-1234-1234567890ab",
+    "03000200-0400-0500-0006-000700080008",
+];
+
+/// Memeriksa apakah string UUID kosong, tidak berformat UUID valid (`8-4-4-4-12` hex),
+/// termasuk dalam daftar placeholder SMBIOS generik, atau seluruh karakter hex-nya identik.
+pub fn is_generic_or_invalid_uuid(uuid: &str) -> bool {
+    let normalized = uuid.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if bytes.len() != 36 {
+        return true;
+    }
+
+    // Validasi format 8-4-4-4-12 dengan karakter hex ASCII
+    for (i, &b) in bytes.iter().enumerate() {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != b'-' {
+                return true;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return true;
+        }
+    }
+
+    if GENERIC_SMBIOS_UUIDS.contains(&normalized.as_str()) {
+        return true;
+    }
+
+    // Tolak UUID dengan seluruh 32 karakter hex identik (misal aaaaaaaa-..., 99999999-...)
+    let mut hex_iter = bytes.iter().copied().filter(|&b| b != b'-');
+    if let Some(first) = hex_iter.next() {
+        if hex_iter.all(|b| b == first) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Menghasilkan UUID v4 baru berbasis entropi waktu + PID + hostname + counter untuk fallback persisten terakhir.
+fn generate_fallback_uuid_v4() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "UNKNOWN".to_string());
+
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(host.as_bytes());
+    let mut digest = [0u8; 16];
+    let hash = hasher.finalize();
+    digest.copy_from_slice(&hash[..16]);
+
+    // RFC 4122 version 4 & variant 10xx
+    digest[6] = (digest[6] & 0x0f) | 0x40;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5],
+        digest[6], digest[7],
+        digest[8], digest[9],
+        digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]
+    )
+}
+
+/// Membaca atau membuat UUID persisten pada path file fallback (`C:\ProgramData\ITMS\machine_uuid.txt`).
+pub fn load_or_create_persistent_uuid(path: &Path) -> String {
+    if let Ok(existing) = fs::read_to_string(path) {
+        let trimmed = existing.trim();
+        if !is_generic_or_invalid_uuid(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+
+    let generated = generate_fallback_uuid_v4();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(e) = fs::write(path, &generated) {
+        warn!(
+            "Gagal menyimpan persistent fallback UUID ke {:?}: {}",
+            path, e
+        );
+    } else {
+        info!(
+            "Persistent fallback machine_uuid dibuat dan disimpan ke {:?}: {}",
+            path, generated
+        );
+    }
+    generated
+}
+
+/// Membaca `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` menggunakan Win32 Registry API
+/// dengan flag `KEY_WOW64_64KEY` agar konsisten antara binary 32-bit (`x86`) dan 64-bit (`x86_64`) di OS 64-bit.
+pub fn fetch_windows_machine_guid() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        KEY_WOW64_64KEY, REG_VALUE_TYPE,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(r"SOFTWARE\Microsoft\Cryptography")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = OsStr::new("MachineGuid")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let mut buf = [0u16; 128];
+        let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let mut val_type = REG_VALUE_TYPE::default();
+        let query_res = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut buf_bytes),
+        );
+        let _ = RegCloseKey(hkey);
+
+        if query_res.is_err() || buf_bytes == 0 {
+            return None;
+        }
+
+        let u16_len = (buf_bytes as usize) / std::mem::size_of::<u16>();
+        let slice = &buf[..u16_len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let guid = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+        if guid.is_empty() {
+            None
+        } else {
+            Some(guid)
+        }
+    }
+}
+
+/// Alur deterministik & testable untuk menentukan `machine_uuid`:
+/// 1. SMBIOS UUID (jika valid dan bukan generic/placeholder).
+/// 2. Fallback ke Windows `MachineGuid` (jika valid dan bukan generic).
+/// 3. Fallback ke persistent UUID file (`C:\ProgramData\ITMS\machine_uuid.txt`).
+pub fn resolve_machine_uuid(
+    smbios_uuid: Option<&str>,
+    machine_guid: Option<&str>,
+    persistent_path: &Path,
+) -> String {
+    if let Some(raw) = smbios_uuid {
+        let trimmed = raw.trim();
+        if !is_generic_or_invalid_uuid(trimmed) {
+            return trimmed.to_string();
+        }
+        warn!(
+            "SMBIOS UUID '{}' terdeteksi generic/placeholder atau tidak valid; beralih ke fallback Windows MachineGuid.",
+            trimmed
+        );
+    }
+
+    if let Some(guid) = machine_guid {
+        let trimmed = guid.trim();
+        if !is_generic_or_invalid_uuid(trimmed) {
+            info!(
+                "Menggunakan fallback Windows Registry MachineGuid sebagai machine_uuid: {}",
+                trimmed
+            );
+            return trimmed.to_string();
+        }
+        warn!(
+            "Windows MachineGuid '{}' tidak valid/generic; beralih ke persistent fallback UUID.",
+            trimmed
+        );
+    } else {
+        warn!("Gagal membaca Windows MachineGuid; beralih ke persistent fallback UUID.");
+    }
+
+    load_or_create_persistent_uuid(persistent_path)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMetrics {
@@ -71,38 +286,27 @@ impl HardwareCollector {
         }
     }
 
-    /// Mengambil UUID unik mesin via SMBIOS / WMI / Registry fallback
+    /// Mengambil UUID unik mesin via SMBIOS / WMI dengan blacklist placeholder generik,
+    /// fallback ke HKLM\...\Cryptography\MachineGuid (KEY_WOW64_64KEY), dan fallback file persisten.
     fn fetch_smbios_uuid() -> String {
-        // Coba via WMI / PowerShell perintah cepat
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID"])
-            .output();
+        let smbios_candidate = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        if let Ok(out) = output {
-            let res = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !res.is_empty() && res.len() > 10 {
-                return res;
-            }
-        }
-
-        // Fallback: Registry MachineGuid
-        let reg_output = std::process::Command::new("reg")
-            .args(["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"])
-            .output();
-
-        if let Ok(out) = reg_output {
-            let res = String::from_utf8_lossy(&out.stdout);
-            for line in res.lines() {
-                if line.contains("MachineGuid") {
-                    if let Some(val) = line.split_whitespace().last() {
-                        return val.trim().to_string();
-                    }
-                }
-            }
-        }
-
-        warn!("Gagal mendapatkan SMBIOS UUID, menggunakan default fallback.");
-        "00000000-0000-0000-0000-000000000000".to_string()
+        let machine_guid = fetch_windows_machine_guid();
+        resolve_machine_uuid(
+            smbios_candidate.as_deref(),
+            machine_guid.as_deref(),
+            Path::new(PERSISTENT_UUID_PATH),
+        )
     }
 
     /// Mengambil hostname komputer
@@ -264,5 +468,89 @@ mod tests {
         assert!(!identity.ip_address.is_empty());
         assert_eq!(identity.mac_address.len(), 17);
         assert_ne!(identity.mac_address, "00:00:00:00:00:00");
+        assert!(!is_generic_or_invalid_uuid(&identity.machine_uuid));
+    }
+
+    #[test]
+    fn test_is_generic_or_invalid_uuid() {
+        // Placeholder pabrik terkenal & variasi case/whitespace -> wajib ditolak (true)
+        let bad_uuids = [
+            "",
+            "   ",
+            "not-a-uuid",
+            "03000200-0400-0500-0006-000700080009",
+            "  03000200-0400-0500-0006-000700080009  ",
+            "03000200-0400-0500-0006-000700080008",
+            "00020003-0004-0005-0006-000700080009",
+            "00000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "11111111-1111-1111-1111-111111111111",
+            "12345678-1234-1234-1234-1234567890AB",
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "99999999-9999-9999-9999-999999999999",
+            "GGGGGGGG-1234-1234-1234-1234567890AB",
+        ];
+        for bad in bad_uuids {
+            assert!(
+                is_generic_or_invalid_uuid(bad),
+                "UUID '{}' seharusnya terdeteksi generic/invalid",
+                bad
+            );
+        }
+
+        // UUID unik normal -> wajib lolos (false)
+        let good_uuids = [
+            "4C4C4544-004B-4D10-8043-B2C04F323533",
+            "9f3b1c20-7e44-4d8a-9b12-3f7a81c456de",
+            "  d8a1f2c3-5b6e-47a8-9c01-23456789abcd  ",
+        ];
+        for good in good_uuids {
+            assert!(
+                !is_generic_or_invalid_uuid(good),
+                "UUID valid '{}' tidak boleh dianggap generic",
+                good
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_machine_uuid_fallback_chain() {
+        let tmp_file = std::env::temp_dir().join("itms_test_persistent_machine_uuid.txt");
+        let _ = fs::remove_file(&tmp_file);
+
+        // 1. SMBIOS valid & unik -> tetap dipakai apa adanya (backward-compatible)
+        let normal = resolve_machine_uuid(
+            Some("4C4C4544-004B-4D10-8043-B2C04F323533"),
+            Some("9f3b1c20-7e44-4d8a-9b12-3f7a81c456de"),
+            &tmp_file,
+        );
+        assert_eq!(normal, "4C4C4544-004B-4D10-8043-B2C04F323533");
+
+        // 2. SMBIOS generic OEM -> fallback ke Windows MachineGuid
+        let fallback_guid = resolve_machine_uuid(
+            Some("03000200-0400-0500-0006-000700080009"),
+            Some("9f3b1c20-7e44-4d8a-9b12-3f7a81c456de"),
+            &tmp_file,
+        );
+        assert_eq!(fallback_guid, "9f3b1c20-7e44-4d8a-9b12-3f7a81c456de");
+
+        // 3. SMBIOS & MachineGuid gagal/invalid -> buat & baca ulang persistent UUID file
+        let created = resolve_machine_uuid(
+            Some("03000200-0400-0500-0006-000700080009"),
+            None,
+            &tmp_file,
+        );
+        assert!(!is_generic_or_invalid_uuid(&created));
+        let reloaded = resolve_machine_uuid(None, Some("00000000-0000-0000-0000-000000000000"), &tmp_file);
+        assert_eq!(created, reloaded);
+
+        let _ = fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn test_fetch_windows_machine_guid_reads_valid_guid() {
+        let guid = fetch_windows_machine_guid().expect("Windows MachineGuid harus terbaca via KEY_WOW64_64KEY");
+        assert!(!is_generic_or_invalid_uuid(&guid));
     }
 }

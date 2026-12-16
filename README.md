@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.7.0-brightgreen.svg)](releases/v0.7.0/)
+[![Release Version](https://img.shields.io/badge/release-v0.7.2-brightgreen.svg)](releases/v0.7.2/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,13 @@
 
 ## 🌟 Fitur Utama
 
+* **🔑 Fix Sinkronisasi Unattended Password RustDesk (`RustDesk.toml` Real-State Check) (v0.7.2):**
+  * Memeriksa kondisi riil `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk.toml` sebelum melewati sinkronisasi password — jika `password = ''` atau key `password` belum ada, daemon memaksa eksekusi `rustdesk.exe --password <pw>` meski cache hash lokal sudah cocok, lalu memverifikasi ulang hasil penulisan.
+  * Setelah `INSTALL_RUSTDESK` selesai, daemon menunggu service `RustDesk` berstatus `Running` dan `RustDesk.toml` siap (hingga 20 detik), membersihkan cache hash lama, lalu langsung menerapkan `unattended_password` secara otomatis.
+  * Deserialisasi `RustDeskServerConfig` aman terhadap field `null` dan seluruh log sinkronisasi bebas plaintext password.
+* **🆔 Blacklist Generic SMBIOS UUID & Hardening Download `INSTALL_RUSTDESK` (v0.7.1):**
+  * Mencegah bentrok perangkat OEM/rakitan dengan SMBIOS UUID placeholder pabrik (`03000200-0400-0500-0006-000700080009`, all-zero, all-F, repeated-hex, dll.): otomatis fallback ke `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (dibaca dengan `KEY_WOW64_64KEY` agar konsisten 32-bit/64-bit) dan fallback persisten ke `C:\ProgramData\ITMS\machine_uuid.txt` — sambil mempertahankan SMBIOS UUID perangkat normal apa adanya.
+  * Validasi ketat `INSTALL_RUSTDESK`: menyertakan `?arch=<agent_arch>` + header `X-Agent-Arch`, menolak `Content-Type` HTML/XHTML, memverifikasi magic bytes PE **`MZ`** (`0x4D 0x5A`) & header `X-ITMS-SHA256`, serta mencatat log diagnostik terstruktur.
 * **🧩 Multi-Arch (`x64` & `x86`), Dual Named Pipe `ITMSAgentUser`, OS/Portable Lockdown & Quick Fix (v0.7.0):**
   * **Multi-Arch Support (`x86_64` & `x86` Windows 10 32-bit):** Kompilasi dual target (`x86_64-pc-windows-gnu` & `i686-pc-windows-gnu`), pengiriman header `X-Agent-Arch` pada OTA Updater (`latest-release` & download binary) serta RustDesk Installer dengan verifikasi ketat `X-ITMS-SHA256`, dan ekspos field `agent_arch` pada status `\\.\pipe\ITMSAgentControl`.
   * **Upgrade Browser Policy (Chrome, Edge & Firefox):** Menambahkan `BrowserGuestModeEnabled=0`, `AllowDeletingBrowserHistory=0`, `ExtensionInstallBlocklist` (`"1"="*"`) untuk Chrome & Edge, serta kebijakan penuh Mozilla Firefox (`DisablePrivateBrowsing=1`, `BlockAboutAddons=1`, `BlockAboutConfig=1`, `DNSOverHTTPS\Enabled=0`, `ExtensionSettings` blocked) yang dikontrol flag `[policy] block_browser_extensions`.
@@ -73,7 +80,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.0/`](releases/v0.7.0/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.2/`](releases/v0.7.2/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -141,8 +148,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.7.0/                 # Arsip rilis v0.7.0 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.7.0)
+│   ├── v0.7.2/                 # Arsip rilis v0.7.2 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.7.2)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)

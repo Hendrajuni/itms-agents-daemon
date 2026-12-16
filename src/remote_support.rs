@@ -35,27 +35,36 @@ pub struct RustDeskStatusInfo {
     pub rustdesk_status: String,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RustDeskServerConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id_server: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub relay_server: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub public_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub default_policy: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub remote_policy: String,
-    #[serde(default)]
+    #[serde(default, alias = "permanent_password", deserialize_with = "deserialize_null_default")]
     pub unattended_password: String,
     #[serde(default)]
     pub harden_rustdesk_service: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub installer_download_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub installer_sha256: String,
 }
 
@@ -107,6 +116,26 @@ pub fn parse_rustdesk_id_from_toml(content: &str) -> Option<String> {
         None
     } else {
         Some(id.to_string())
+    }
+}
+
+/// Memeriksa apakah konten `RustDesk.toml` masih memiliki `password = ''` atau key `password` belum ada.
+/// Mengembalikan `true` jika password kosong / tidak ditemukan / gagal parse.
+pub fn is_rustdesk_toml_password_empty(content: &str) -> bool {
+    let Ok(table) = content.parse::<toml::Table>() else {
+        return true;
+    };
+    match table.get("password").and_then(|v| v.as_str()) {
+        Some(pwd) => pwd.trim().is_empty(),
+        None => true,
+    }
+}
+
+/// Memeriksa kondisi riil file `RustDesk.toml` di disk apakah `password` masih kosong atau file belum ada.
+pub fn is_rustdesk_password_missing_on_disk(toml_path: &Path) -> bool {
+    match fs::read_to_string(toml_path) {
+        Ok(content) => is_rustdesk_toml_password_empty(&content),
+        Err(_) => true,
     }
 }
 
@@ -305,6 +334,18 @@ fn start_rustdesk_service() {
         .output();
 }
 
+/// Menunggu Windows Service `RustDesk` masuk state `running` (maksimal `max_wait_secs` detik).
+fn wait_for_rustdesk_service_running(max_wait_secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
+    while Instant::now() < deadline {
+        if query_rustdesk_service_state().as_deref() == Some("running") {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    query_rustdesk_service_state().as_deref() == Some("running")
+}
+
 /// Menghitung hash SHA-256 hex lowercase untuk teks password unattended.
 pub fn compute_password_sha256(password: &str) -> String {
     let mut hasher = Sha256::new();
@@ -357,11 +398,14 @@ fn set_rustdesk_permanent_password_cli(password: &str) -> Result<(), String> {
     }
 }
 
-/// Helper testable & idempoten untuk menyinkronkan permanent password RustDesk terhadap cache hash lokal.
+/// Helper testable & idempoten untuk menyinkronkan permanent password RustDesk terhadap cache hash lokal
+/// DAN kondisi riil `RustDesk.toml` (jika `rustdesk_toml_path` disediakan dan `password = ''` / belum ada,
+/// maka `apply_fn` tetap dipaksa dijalankan meski hash cache lokal cocok).
 /// Mengembalikan `Ok(true)` jika password diperbarui, atau `Ok(false)` jika sudah sinkron / kosong.
-pub fn sync_unattended_password_with_runner<F>(
+pub fn sync_unattended_password_checked<F>(
     password: &str,
     hash_cache_path: &Path,
+    rustdesk_toml_path: Option<&Path>,
     apply_fn: F,
 ) -> Result<bool, String>
 where
@@ -372,11 +416,24 @@ where
         return Ok(false);
     }
 
+    let toml_pwd_missing = rustdesk_toml_path
+        .map(is_rustdesk_password_missing_on_disk)
+        .unwrap_or(false);
+
     let desired_hash = compute_password_sha256(trimmed);
-    if let Ok(existing_hash) = fs::read_to_string(hash_cache_path) {
-        if existing_hash.trim().eq_ignore_ascii_case(&desired_hash) {
-            return Ok(false);
-        }
+    let hash_matches = fs::read_to_string(hash_cache_path)
+        .ok()
+        .map(|h| h.trim().eq_ignore_ascii_case(&desired_hash))
+        .unwrap_or(false);
+
+    if hash_matches && !toml_pwd_missing {
+        return Ok(false);
+    }
+
+    if hash_matches && toml_pwd_missing {
+        warn!(
+            "RustDesk.toml masih memiliki password kosong/tidak ada meskipun cache hash cocok; memaksa ulang penerapan permanent password RustDesk."
+        );
     }
 
     apply_fn(trimmed)?;
@@ -389,6 +446,18 @@ where
         .map_err(|e| format!("Gagal menyimpan hash password RustDesk ke {:?}: {}", hash_cache_path, e))?;
 
     Ok(true)
+}
+
+/// Wrapper backward-compatible untuk menyinkronkan permanent password RustDesk terhadap cache hash lokal.
+pub fn sync_unattended_password_with_runner<F>(
+    password: &str,
+    hash_cache_path: &Path,
+    apply_fn: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    sync_unattended_password_checked(password, hash_cache_path, None, apply_fn)
 }
 
 /// Menerapkan Anti-Stop Hardening pada Windows Service `RustDesk` secara idempoten:
@@ -502,32 +571,12 @@ pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
         }
     }
 
-    // Central Unattended Permanent Password (idempoten via SHA-256 cache di C:\ProgramData\ITMS\rustdesk_pwd.hash)
-    if policy == "unattended" && !cfg.unattended_password.trim().is_empty() {
-        let hash_path = Path::new(RUSTDESK_PWD_HASH_PATH);
-        match sync_unattended_password_with_runner(
-            &cfg.unattended_password,
-            hash_path,
-            set_rustdesk_permanent_password_cli,
-        ) {
-            Ok(true) => {
-                info!("Central Unattended Permanent Password RustDesk berhasil diperbarui via LocalSystem.");
-                needs_restart = true;
-            }
-            Ok(false) => {
-                debug!("Central Unattended Permanent Password RustDesk sudah sinkron.");
-            }
-            Err(e) => {
-                warn!("Gagal menyinkronkan permanent password RustDesk: {}", e);
-            }
-        }
-    }
-
     let mut changed = false;
     if needs_restart {
-        info!("Merestart Windows Service RustDesk agar konfigurasi/password baru aktif...");
+        info!("Merestart Windows Service RustDesk agar konfigurasi RustDesk2.toml baru aktif...");
         stop_rustdesk_service();
         start_rustdesk_service();
+        let _ = wait_for_rustdesk_service_running(8);
         changed = true;
     } else if status.rustdesk_status == "stopped" {
         info!(
@@ -535,7 +584,47 @@ pub fn apply_rustdesk_config(cfg: &RustDeskServerConfig) -> bool {
             policy
         );
         start_rustdesk_service();
+        let _ = wait_for_rustdesk_service_running(8);
         changed = true;
+    }
+
+    // Central Unattended Permanent Password:
+    // Cek kondisi riil RustDesk.toml (`password = ''` / belum ada) SEBELUM skip meskipun hash cache cocok.
+    if policy == "unattended" {
+        if cfg.unattended_password.trim().is_empty() {
+            warn!("Remote Support policy='unattended', tetapi unattended_password dari server ITMS kosong.");
+        } else {
+            let hash_path = Path::new(RUSTDESK_PWD_HASH_PATH);
+            let rustdesk_toml_path = config_dir.join("RustDesk.toml");
+            match sync_unattended_password_checked(
+                &cfg.unattended_password,
+                hash_path,
+                Some(&rustdesk_toml_path),
+                set_rustdesk_permanent_password_cli,
+            ) {
+                Ok(true) => {
+                    info!(
+                        "Central Unattended Permanent Password RustDesk berhasil diterapkan via LocalSystem (len={}).",
+                        cfg.unattended_password.trim().len()
+                    );
+                    // Verifikasi cepat apakah RustDesk.toml sudah terisi; jika masih kosong hapus hash cache agar dicoba ulang
+                    thread::sleep(Duration::from_millis(500));
+                    if is_rustdesk_password_missing_on_disk(&rustdesk_toml_path) {
+                        warn!(
+                            "Verifikasi pasca rustdesk.exe --password: password di RustDesk.toml masih kosong; cache hash dibersihkan agar dicoba ulang pada siklus berikutnya."
+                        );
+                        let _ = fs::remove_file(hash_path);
+                    }
+                    changed = true;
+                }
+                Ok(false) => {
+                    debug!("Central Unattended Permanent Password RustDesk sudah sinkron (hash & RustDesk.toml terverifikasi).");
+                }
+                Err(e) => {
+                    warn!("Gagal menerapkan permanent password RustDesk: {}", e);
+                }
+            }
+        }
     }
 
     // Anti-Stop Hardening pada Windows Service RustDesk (idempoten)
@@ -601,6 +690,62 @@ fn run_silent_installer_blocking(installer_path: &Path) -> Result<(), String> {
     }
 }
 
+/// Memastikan URL download installer RustDesk menyertakan query parameter `arch=<agent_arch>`
+/// apabila belum ada di query string (idempoten).
+pub fn append_arch_query_param(url: &str, arch: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        let has_arch = query.split('&').any(|pair| {
+            pair.split_once('=')
+                .map(|(k, _)| k.eq_ignore_ascii_case("arch"))
+                .unwrap_or(false)
+        });
+        if has_arch {
+            return trimmed.to_string();
+        }
+        format!("{}&arch={}", trimmed, arch)
+    } else {
+        format!("{}?arch={}", trimmed, arch)
+    }
+}
+
+/// Memvalidasi header `Content-Type` agar respons HTML (misal halaman login/error/proxy) ditolak sebelum dieksekusi.
+pub fn validate_installer_content_type(headers: &HeaderMap) -> Result<(), String> {
+    if let Some(ct_val) = headers.get(reqwest::header::CONTENT_TYPE) {
+        let ct = ct_val
+            .to_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if ct.contains("text/html") || ct.contains("application/xhtml") {
+            return Err(format!(
+                "Content-Type tidak valid untuk installer executable: '{}' (kemungkinan halaman error/redirect HTML)",
+                ct
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Memvalidasi 2 byte pertama file installer adalah magic bytes Windows PE `MZ` (`0x4D 0x5A`).
+pub fn validate_pe_magic_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 2 {
+        return Err(format!(
+            "Ukuran file installer terlalu kecil ({} bytes), bukan binary PE valid",
+            bytes.len()
+        ));
+    }
+    if bytes[0] != 0x4D || bytes[1] != 0x5A {
+        return Err(format!(
+            "Magic bytes file installer bukan Windows PE 'MZ' (ditemukan: 0x{:02X} 0x{:02X}, ukuran={} bytes)",
+            bytes[0],
+            bytes[1],
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Membangun HTTP headers untuk request download installer RustDesk (termasuk `X-Agent-Arch`).
 pub fn build_installer_headers(server_cfg: &ServerConfig, machine_uuid: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -640,10 +785,12 @@ pub async fn install_rustdesk_silent(
     let expected_sha = validate_sha256_hex(&cfg.installer_sha256)
         .ok_or_else(|| "installer_sha256 tidak valid (harus 64 karakter hex)".to_string())?;
 
-    let full_dl_url = resolve_download_url(&server_cfg.url, raw_url);
+    let arch = current_agent_arch();
+    let resolved_url = resolve_download_url(&server_cfg.url, raw_url);
+    let full_dl_url = append_arch_query_param(&resolved_url, arch);
     info!(
-        "Memulai Controlled Silent Install RustDesk. Mengunduh installer dari {}...",
-        full_dl_url
+        "INSTALL_RUSTDESK: Memulai Controlled Silent Install (arch={}). Mengunduh installer dari {}...",
+        arch, full_dl_url
     );
 
     // 3. Unduh installer ke %PROGRAMDATA%\ITMS\tmp\rustdesk-installer.exe (timeout 180s)
@@ -659,24 +806,62 @@ pub async fn install_rustdesk_silent(
         .headers(headers)
         .send()
         .await
-        .map_err(|e| format!("Gagal mengunduh installer RustDesk: {}", e))?;
+        .map_err(|e| {
+            error!("INSTALL_RUSTDESK GAGAL [network]: {} (url={})", e, full_dl_url);
+            format!("Gagal mengunduh installer RustDesk: {}", e)
+        })?;
 
-    if !res.status().is_success() {
-        return Err(format!(
-            "Download installer RustDesk gagal: HTTP {}",
-            res.status()
-        ));
+    let http_status = res.status();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("<none>")
+        .to_string();
+
+    if !http_status.is_success() {
+        let reason = format!(
+            "Download installer RustDesk gagal: HTTP {} (Content-Type={}, url={})",
+            http_status, content_type, full_dl_url
+        );
+        error!("INSTALL_RUSTDESK ABORT: {}", reason);
+        return Err(reason);
+    }
+
+    if let Err(e) = validate_installer_content_type(res.headers()) {
+        error!(
+            "INSTALL_RUSTDESK ABORT [invalid_content_type]: {} (HTTP {}, url={})",
+            e, http_status, full_dl_url
+        );
+        return Err(e);
     }
 
     if let Err(e) = verify_response_sha256_header(res.headers(), &expected_sha) {
-        error!("INSTALL_RUSTDESK ABORT: {}", e);
+        error!("INSTALL_RUSTDESK ABORT [sha256_header]: {} (HTTP {})", e, http_status);
         return Err(e);
     }
 
     let bytes = res
         .bytes()
         .await
-        .map_err(|e| format!("Gagal membaca body installer RustDesk: {}", e))?;
+        .map_err(|e| {
+            error!("INSTALL_RUSTDESK GAGAL [read_body]: {}", e);
+            format!("Gagal membaca body installer RustDesk: {}", e)
+        })?;
+
+    if let Err(e) = validate_pe_magic_bytes(&bytes) {
+        error!(
+            "INSTALL_RUSTDESK ABORT [invalid_pe_magic]: {} (HTTP {}, Content-Type={})",
+            e, http_status, content_type
+        );
+        return Err(e);
+    }
+    info!(
+        "INSTALL_RUSTDESK: Unduhan selesai (HTTP {}, Content-Type={}, ukuran={} bytes, PE magic 'MZ' valid).",
+        http_status,
+        content_type,
+        bytes.len()
+    );
 
     let installer_path = rustdesk_installer_temp_path();
     if let Some(parent) = installer_path.parent() {
@@ -722,13 +907,22 @@ pub async fn install_rustdesk_silent(
     let _ = fs::remove_file(&installer_path);
     install_result?;
 
-    info!("Silent install RustDesk selesai. Menunggu 5 detik agar Windows Service RustDesk terbentuk...");
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    info!("Silent install RustDesk selesai. Menunggu Windows Service RustDesk aktif & RustDesk.toml siap (maks 20 detik)...");
+    let rustdesk_toml_path = PathBuf::from(RUSTDESK_CONFIG_DIR).join("RustDesk.toml");
+    for _ in 0..20 {
+        let svc_running = query_rustdesk_service_state().as_deref() == Some("running");
+        if svc_running && rustdesk_toml_path.exists() {
+            info!("Windows Service RustDesk aktif (Running) dan RustDesk.toml siap.");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 
-    // Reset flag hardening agar service RustDesk yang baru terpasang langsung di-harden
+    // Reset flag hardening & bersihkan cache hash password lama agar fresh install pasti menerapkan password unattended
     RUSTDESK_HARDENED_APPLIED.store(false, Ordering::Relaxed);
+    let _ = fs::remove_file(RUSTDESK_PWD_HASH_PATH);
 
-    // 6. Auto-inject RustDesk2.toml, terapkan policy, password, & anti-stop hardening
+    // 6. Auto-inject RustDesk2.toml, terapkan policy, unattended password, & anti-stop hardening
     let cfg_apply = cfg.clone();
     let _ = tokio::task::spawn_blocking(move || apply_rustdesk_config(&cfg_apply)).await;
     info!("Instalasi & auto-konfigurasi RustDesk selesai. ID akan dilaporkan pada heartbeat berikutnya.");
@@ -755,8 +949,9 @@ pub fn spawn_install_rustdesk_async(
     }
 
     runtime_handle.spawn(async move {
-        if let Err(e) = install_rustdesk_silent(server_cfg, machine_uuid, cfg).await {
-            error!("Gagal menjalankan INSTALL_RUSTDESK: {}", e);
+        match install_rustdesk_silent(server_cfg, machine_uuid, cfg).await {
+            Ok(()) => info!("INSTALL_RUSTDESK SUKSES: RustDesk terpasang dan terkonfigurasi."),
+            Err(e) => error!("INSTALL_RUSTDESK GAGAL: {}", e),
         }
         installing_flag.store(false, Ordering::SeqCst);
     });
@@ -1035,5 +1230,123 @@ verification-method = 'use-temporary-password'
             headers.get("X-Machine-UUID").and_then(|v| v.to_str().ok()),
             Some("UUID-RD-TEST")
         );
+    }
+
+    #[test]
+    fn test_append_arch_query_param_and_installer_validations() {
+        assert_eq!(
+            append_arch_query_param(
+                "https://itms.example.test/network/api/remote-support/rustdesk-installer/",
+                "x86"
+            ),
+            "https://itms.example.test/network/api/remote-support/rustdesk-installer/?arch=x86"
+        );
+        assert_eq!(
+            append_arch_query_param(
+                "https://itms.example.test/network/api/remote-support/rustdesk-installer/?foo=1",
+                "x86_64"
+            ),
+            "https://itms.example.test/network/api/remote-support/rustdesk-installer/?foo=1&arch=x86_64"
+        );
+        assert_eq!(
+            append_arch_query_param(
+                "https://itms.example.test/network/api/remote-support/rustdesk-installer/?arch=x86",
+                "x86_64"
+            ),
+            "https://itms.example.test/network/api/remote-support/rustdesk-installer/?arch=x86"
+        );
+
+        // Content-Type validation
+        let mut html_headers = HeaderMap::new();
+        html_headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        assert!(validate_installer_content_type(&html_headers).is_err());
+
+        let mut xhtml_headers = HeaderMap::new();
+        xhtml_headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xhtml+xml"),
+        );
+        assert!(validate_installer_content_type(&xhtml_headers).is_err());
+
+        let mut bin_headers = HeaderMap::new();
+        bin_headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        assert!(validate_installer_content_type(&bin_headers).is_ok());
+
+        // PE MZ magic bytes validation
+        assert!(validate_pe_magic_bytes(b"MZ\x90\x00\x03\x00").is_ok());
+        assert!(validate_pe_magic_bytes(b"<!DOCTYPE html>").is_err());
+        assert!(validate_pe_magic_bytes(b"M").is_err());
+        assert!(validate_pe_magic_bytes(b"").is_err());
+    }
+
+    #[test]
+    fn test_is_rustdesk_toml_password_empty() {
+        assert!(is_rustdesk_toml_password_empty("id = '1238312'\npassword = ''\n"));
+        assert!(is_rustdesk_toml_password_empty("id = '1238312'\npassword = '   '\n"));
+        assert!(is_rustdesk_toml_password_empty("id = '1238312'\nenc_id = 'abc'\n"));
+        assert!(is_rustdesk_toml_password_empty(""));
+        assert!(is_rustdesk_toml_password_empty("invalid = [toml"));
+        assert!(!is_rustdesk_toml_password_empty(
+            "id = '1238312'\npassword = '00EncryptedPasswordHash=='\n"
+        ));
+    }
+
+    #[test]
+    fn test_sync_unattended_password_forces_reapply_when_toml_password_empty() {
+        let tmp_dir = std::env::temp_dir().join("itms_rd_pwd_toml_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let hash_path = tmp_dir.join("rustdesk_pwd.hash");
+        let toml_path = tmp_dir.join("RustDesk.toml");
+
+        let pw = "UnattendedSecret#2026";
+        let pw_hash = compute_password_sha256(pw);
+
+        // Skenario 1: Cache hash sudah cocok, TAPI RustDesk.toml berisi password = '' -> WAJIB paksa apply!
+        fs::write(&hash_path, &pw_hash).unwrap();
+        fs::write(&toml_path, "id = '1238312'\npassword = ''\n").unwrap();
+
+        let mut called = 0usize;
+        let res = sync_unattended_password_checked(pw, &hash_path, Some(&toml_path), |applied_pw| {
+            called += 1;
+            assert_eq!(applied_pw, pw);
+            // Simulasikan rustdesk.exe --password mengisi password di RustDesk.toml
+            fs::write(&toml_path, "id = '1238312'\npassword = '00EncryptedValue'\n").unwrap();
+            Ok(())
+        });
+        assert_eq!(res, Ok(true));
+        assert_eq!(called, 1);
+
+        // Skenario 2: Cache hash cocok DAN RustDesk.toml sudah terisi -> idempoten (skip)
+        let res2 = sync_unattended_password_checked(pw, &hash_path, Some(&toml_path), |_| {
+            panic!("Tidak boleh dipanggil ulang jika hash cocok dan RustDesk.toml sudah terisi")
+        });
+        assert_eq!(res2, Ok(false));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_rustdesk_server_config_handles_null_fields() {
+        let json_with_null = r#"{
+            "enabled": true,
+            "id_server": "remote.example.test",
+            "relay_server": null,
+            "public_key": "PUBKEY==",
+            "default_policy": "unattended",
+            "remote_policy": null,
+            "unattended_password": null
+        }"#;
+        let parsed: RustDeskServerConfig = serde_json::from_str(json_with_null)
+            .expect("JSON dengan field null pada rustdesk_config wajib ter-parse aman");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.relay_server, "");
+        assert_eq!(parsed.remote_policy, "");
+        assert_eq!(parsed.unattended_password, "");
     }
 }
