@@ -8,6 +8,7 @@ pub mod eventlog_watcher;
 mod flusher;
 mod hardening;
 mod hardware;
+mod logging;
 mod net_etw;
 mod remote_support;
 mod screenshot;
@@ -38,19 +39,29 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use tracing::{error, info, warn, Level};
-use tracing_subscriber::FmtSubscriber;
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Inisialisasi logging
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
-        .finish();
-    let _ = tracing::subscriber::set_global_default(subscriber);
-
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(|s| s.as_str()).unwrap_or("run");
+
+    // Inisialisasi logging berbasis file (C:\ProgramData\ITMS\logs\itms-agent.log) + [logging] level dari agent.toml.
+    // - Mode `--service` / `service`: tulis ke file log saja (tanpa ANSI).
+    // - Mode interaktif (`run`, `watchdog-check`, dll.): tulis ke stdout DAN file log.
+    // - CLI utility ringan (`--version`, `--help`, `hash-password`, `--capture-screen`): tidak menyentuh file log.
+    match command {
+        "service" | "--service" => {
+            let cfg = AgentConfig::load_or_default();
+            logging::init_logging(&cfg.logging.level, false);
+        }
+        "run" | "watchdog-check" | "--watchdog-check" | "install" | "uninstall" | "start"
+        | "stop" | "emergency-unlock" | "--emergency-unlock" => {
+            let cfg = AgentConfig::load_or_default();
+            logging::init_logging(&cfg.logging.level, true);
+        }
+        _ => {}
+    }
 
     match command {
         "install" => {

@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.7.2-brightgreen.svg)](releases/v0.7.2/)
+[![Release Version](https://img.shields.io/badge/release-v0.7.3-brightgreen.svg)](releases/v0.7.3/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,10 @@
 
 ## 🌟 Fitur Utama
 
+* **📝 Rolling File Logging Real-Time (`C:\ProgramData\ITMS\logs\itms-agent.log`) (v0.7.3):**
+  * Menulis log real-time bebas kode ANSI (`with_ansi(false)`, langsung `flush()` per baris) ke `C:\ProgramData\ITMS\logs\itms-agent.log` untuk mendukung tab **Log & Diagnostik** di `Nafistack Agent Control`.
+  * Rotasi otomatis berdasarkan ukuran (maks **5 MB**) maupun pergantian hari ke `itms-agent-YYYYMMDD-HHMMSS.log`, dengan pruning otomatis untuk arsip > **5 hari** / > **5 file**.
+  * Menghormati `[logging] level` dari `agent.toml` (`trace`/`debug`/`info`/`warn`/`error`), menulis ke file log saat mode `--service` dan ke `stdout` + file log saat mode interaktif `run`.
 * **🔑 Fix Sinkronisasi Unattended Password RustDesk (`RustDesk.toml` Real-State Check) (v0.7.2):**
   * Memeriksa kondisi riil `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk.toml` sebelum melewati sinkronisasi password — jika `password = ''` atau key `password` belum ada, daemon memaksa eksekusi `rustdesk.exe --password <pw>` meski cache hash lokal sudah cocok, lalu memverifikasi ulang hasil penulisan.
   * Setelah `INSTALL_RUSTDESK` selesai, daemon menunggu service `RustDesk` berstatus `Running` dan `RustDesk.toml` siap (hingga 20 detik), membersihkan cache hash lama, lalu langsung menerapkan `unattended_password` secara otomatis.
@@ -80,7 +84,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.2/`](releases/v0.7.2/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.3/`](releases/v0.7.3/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -148,8 +152,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.7.2/                 # Arsip rilis v0.7.2 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.7.2)
+│   ├── v0.7.3/                 # Arsip rilis v0.7.3 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.7.3)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)
@@ -162,7 +166,8 @@ itms-agents-daemon/
 │   ├── eventlog_watcher.rs     # Windows EventLog push-subscriber (Security & System)
 │   ├── flusher.rs              # HTTP batch flusher (activities, browser_visits, event logs & RustDesk sync)
 │   ├── hardening.rs            # 4-Level Tamper Protection (Recovery, SDDL Lock, Watchdog, Password Hash)
-│   ├── hardware.rs             # Endpoint identity (IP Helper API MAC & UUID) & system metrics
+│   ├── hardware.rs             # Endpoint identity (IP Helper API MAC & UUID + generic SMBIOS blacklist) & metrics
+│   ├── logging.rs              # Rolling file logger (C:\ProgramData\ITMS\logs\itms-agent.log, 5 MB / 5 hari)
 │   ├── main.rs                 # CLI entry point & worker coordinator
 │   ├── net_etw.rs              # Kernel TCPIP event stream accounting (ETW)
 │   ├── remote_support.rs       # RustDesk discovery, idempotent RustDesk2.toml, unattended pwd & service hardening

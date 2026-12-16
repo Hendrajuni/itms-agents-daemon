@@ -1,2 +1,2 @@
-12cb73efa8595c90d2953dc6e6ec7a6c3af2617e1c033f60ab2d7fee58a2c0c5  itms-agents-daemon-v0.7.2-x64.exe
-2de8f2085d4e2770299067342b53e244455eb1bd30c58f6b6ce9107c15fdd75e  itms-agents-daemon-v0.7.2-x86.exe
+51fe6159460566e6d30f4bdcdd05782ea55a2f9d742df79515e488f927e7b92a  itms-agents-daemon-v0.7.3-x64.exe
+e96e12ecbe4d94ce020160e8a20abcb372170f04ca3431d457a2febffc23aece  itms-agents-daemon-v0.7.3-x86.exe

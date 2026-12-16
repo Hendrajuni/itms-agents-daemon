@@ -449,6 +449,7 @@ where
 }
 
 /// Wrapper backward-compatible untuk menyinkronkan permanent password RustDesk terhadap cache hash lokal.
+#[allow(dead_code)]
 pub fn sync_unattended_password_with_runner<F>(
     password: &str,
     hash_cache_path: &Path,
