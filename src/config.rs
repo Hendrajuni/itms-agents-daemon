@@ -28,6 +28,14 @@ pub struct SecurityConfig {
 pub struct PolicyConfig {
     #[serde(default = "default_enforce_browser_policy")]
     pub enforce_browser_policy: bool,
+    #[serde(default = "default_block_incognito")]
+    pub block_incognito: bool,
+    #[serde(default = "default_block_guest_mode")]
+    pub block_guest_mode: bool,
+    #[serde(default = "default_block_delete_history")]
+    pub block_delete_history: bool,
+    #[serde(default = "default_block_dns_over_https")]
+    pub block_dns_over_https: bool,
     #[serde(default = "default_browser_history_interval")]
     pub browser_history_interval_secs: u64,
     #[serde(default = "default_block_browser_extensions")]
@@ -42,6 +50,10 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             enforce_browser_policy: default_enforce_browser_policy(),
+            block_incognito: default_block_incognito(),
+            block_guest_mode: default_block_guest_mode(),
+            block_delete_history: default_block_delete_history(),
+            block_dns_over_https: default_block_dns_over_https(),
             browser_history_interval_secs: default_browser_history_interval(),
             block_browser_extensions: default_block_browser_extensions(),
             enforce_user_lockdown: default_enforce_user_lockdown(),
@@ -160,6 +172,10 @@ fn default_db_path() -> String { "C:\\ProgramData\\ITMS\\buffer\\telemetry_queue
 fn default_max_db_size() -> u64 { 50 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_enforce_browser_policy() -> bool { true }
+fn default_block_incognito() -> bool { true }
+fn default_block_guest_mode() -> bool { true }
+fn default_block_delete_history() -> bool { true }
+fn default_block_dns_over_https() -> bool { true }
 fn default_browser_history_interval() -> u64 { 120 }
 fn default_block_browser_extensions() -> bool { true }
 fn default_enforce_user_lockdown() -> bool { false }
@@ -279,6 +295,10 @@ browser_history_interval_secs = 120
 "#;
         let parsed: AgentConfig = toml::from_str(old_toml).expect("agent.toml lama wajib kompatibel");
         assert!(parsed.policy.enforce_browser_policy);
+        assert!(parsed.policy.block_incognito);
+        assert!(parsed.policy.block_guest_mode);
+        assert!(parsed.policy.block_delete_history);
+        assert!(parsed.policy.block_dns_over_https);
         assert!(parsed.policy.block_browser_extensions);
         assert!(!parsed.policy.enforce_user_lockdown);
         assert!(parsed
@@ -293,5 +313,58 @@ browser_history_interval_secs = 120
             parsed.server.get_call_it_url(),
             "https://itms.domain.com/network/api/agent/call-it/"
         );
+    }
+
+    #[test]
+    fn test_policy_config_granular_overrides() {
+        let granular_toml = r#"
+[server]
+url = "https://itms.domain.com/network/api/telemetry/push/"
+agent_key = "key-123"
+
+[tracker]
+window_sampling_secs = 3
+
+[storage]
+db_path = "C:\\ProgramData\\ITMS\\buffer\\telemetry_queue.db"
+
+[logging]
+level = "info"
+
+[policy]
+enforce_browser_policy = true
+block_incognito = false
+block_guest_mode = true
+block_delete_history = false
+block_dns_over_https = false
+block_browser_extensions = false
+browser_history_interval_secs = 60
+enforce_user_lockdown = true
+blocked_portable_exes = ["powershell.exe", "brave.exe"]
+"#;
+        let parsed: AgentConfig = toml::from_str(granular_toml).expect("agent.toml granular harus valid");
+        assert!(parsed.policy.enforce_browser_policy);
+        assert!(!parsed.policy.block_incognito);
+        assert!(parsed.policy.block_guest_mode);
+        assert!(!parsed.policy.block_delete_history);
+        assert!(!parsed.policy.block_dns_over_https);
+        assert!(!parsed.policy.block_browser_extensions);
+        assert_eq!(parsed.policy.browser_history_interval_secs, 60);
+        assert!(parsed.policy.enforce_user_lockdown);
+        assert_eq!(
+            parsed.policy.blocked_portable_exes,
+            vec!["powershell.exe".to_string(), "brave.exe".to_string()]
+        );
+
+        // Pastikan partial JSON dari ServerPushResponse (Fase 7 IPAM) juga backward-compatible
+        let partial_json = r#"{"enforce_browser_policy": true, "block_incognito": false}"#;
+        let json_policy: PolicyConfig = serde_json::from_str(partial_json).expect("partial policy_config JSON harus valid");
+        assert!(json_policy.enforce_browser_policy);
+        assert!(!json_policy.block_incognito);
+        assert!(json_policy.block_guest_mode);
+        assert!(json_policy.block_delete_history);
+        assert!(json_policy.block_dns_over_https);
+        assert!(json_policy.block_browser_extensions);
+        assert!(!json_policy.enforce_user_lockdown);
     }
 }

@@ -1,5 +1,6 @@
+use crate::browser_policy;
 use crate::classifier::is_ignored_network_process_or_domain;
-use crate::config::{DeviceConfig, ServerConfig};
+use crate::config::{DeviceConfig, PolicyConfig, ServerConfig};
 use crate::hardening;
 use crate::hardware::{HardwareCollector, SystemMetrics};
 use crate::remote_support::{self, RustDeskServerConfig};
@@ -96,6 +97,8 @@ pub struct ServerPushResponse {
     pub rustdesk_config: Option<RustDeskServerConfig>,
     #[serde(default)]
     pub security_config: Option<SecurityConfigPayload>,
+    #[serde(default)]
+    pub policy_config: Option<PolicyConfig>,
 }
 
 pub struct TelemetryFlusher {
@@ -302,6 +305,17 @@ impl TelemetryFlusher {
                             }
                         }
                     }
+                }
+
+                if let Some(ref p_cfg) = server_resp.policy_config {
+                    info!(
+                        "⚡ Menerima live policy_config dari server ITMS (enforce_browser_policy={}, block_incognito={}, enforce_user_lockdown={}). Menerapkan tanpa restart...",
+                        p_cfg.enforce_browser_policy,
+                        p_cfg.block_incognito,
+                        p_cfg.enforce_user_lockdown
+                    );
+                    browser_policy::enforce_enterprise_browser_policies(p_cfg);
+                    browser_policy::init_user_lockdown(p_cfg);
                 }
 
                 if server_resp.command.as_deref() == Some("TRIGGER_FULL_SCAN") {
@@ -542,10 +556,30 @@ mod tests {
         }"#;
         let parsed4: ServerPushResponse = serde_json::from_str(json_capture).unwrap();
         assert_eq!(parsed4.remote_command.as_deref(), Some("CAPTURE_SCREENSHOT"));
+        assert!(parsed4.policy_config.is_none());
         let rd4 = parsed4.rustdesk_config.expect("rustdesk_config harus ter-parse");
         assert_eq!(rd4.remote_policy, "unattended");
         assert_eq!(rd4.unattended_password, "SecretUnattended#2026");
         assert!(rd4.harden_rustdesk_service);
+
+        let json_policy = r#"{
+            "status": "success",
+            "policy_config": {
+                "enforce_browser_policy": true,
+                "block_incognito": false,
+                "block_delete_history": false,
+                "enforce_user_lockdown": true
+            }
+        }"#;
+        let parsed5: ServerPushResponse = serde_json::from_str(json_policy).unwrap();
+        let p_cfg = parsed5.policy_config.expect("policy_config harus ter-parse");
+        assert!(p_cfg.enforce_browser_policy);
+        assert!(!p_cfg.block_incognito);
+        assert!(p_cfg.block_guest_mode);
+        assert!(!p_cfg.block_delete_history);
+        assert!(p_cfg.block_dns_over_https);
+        assert!(p_cfg.block_browser_extensions);
+        assert!(p_cfg.enforce_user_lockdown);
     }
 
     #[test]

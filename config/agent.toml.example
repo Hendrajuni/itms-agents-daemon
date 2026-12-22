@@ -38,8 +38,13 @@ level = "info"
 # override_hostname = "komputer-monitoring"
 
 [policy]
-# Terapkan HKLM Enterprise Browser Policy (Chrome, Edge, Firefox: DoH=off, Incognito/Guest/History/Extensions)
+# Master switch HKLM Enterprise Browser Policy (Chrome, Edge, Firefox)
 enforce_browser_policy = true
+# Sub-kebijakan granular browser (hanya aktif saat enforce_browser_policy = true; jika false otomatis revert Registry)
+block_incognito = true
+block_guest_mode = true
+block_delete_history = true
+block_dns_over_https = true
 # Blokir instalasi ekstensi browser liar di Chrome, Edge, dan Firefox
 block_browser_extensions = true
 # Interval pemindaian riwayat browser Chrome/Edge (detik)

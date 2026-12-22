@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.7.3-brightgreen.svg)](releases/v0.7.3/)
+[![Release Version](https://img.shields.io/badge/release-v0.7.4-brightgreen.svg)](releases/v0.7.4/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,10 @@
 
 ## 🌟 Fitur Utama
 
+* **🛡️ Granular Browser Policy, Auto-Revert Registry & Live Policy Sync (v0.7.4):**
+  * Memperluas `[policy]` di `agent.toml` dengan 4 kontrol granular yang 100% *backward-compatible* (default `true`): `block_incognito`, `block_guest_mode`, `block_delete_history`, dan `block_dns_over_https` (sinkron dengan **Tab 4: Policy** di `itms-agent-control v1.2.0`).
+  * **Auto-Revert Registry Simetris:** Saat `enforce_browser_policy = false`, daemon otomatis membersihkan seluruh Registry value HKLM milik Chrome, Edge, dan Firefox; saat tiap sub-rule diset `false`, hanya value terkait yang dihapus. Demikian pula saat `enforce_user_lockdown = false`, `init_user_lockdown()` otomatis memanggil `clear_user_lockdown_for_sid()` untuk seluruh SID user interaktif.
+  * **Two-Way Live Policy Sync (`ServerPushResponse.policy_config`):** Mendukung penerapan langsung `policy_config` yang dikirim server ITMS-Pro (Fase 7 IPAM) tanpa perlu restart service.
 * **📝 Rolling File Logging Real-Time (`C:\ProgramData\ITMS\logs\itms-agent.log`) (v0.7.3):**
   * Menulis log real-time bebas kode ANSI (`with_ansi(false)`, langsung `flush()` per baris) ke `C:\ProgramData\ITMS\logs\itms-agent.log` untuk mendukung tab **Log & Diagnostik** di `Nafistack Agent Control`.
   * Rotasi otomatis berdasarkan ukuran (maks **5 MB**) maupun pergantian hari ke `itms-agent-YYYYMMDD-HHMMSS.log`, dengan pruning otomatis untuk arsip > **5 hari** / > **5 file**.
@@ -84,7 +88,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.3/`](releases/v0.7.3/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.4/`](releases/v0.7.4/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -117,6 +121,10 @@ level = "info"
 
 [policy]
 enforce_browser_policy = true
+block_incognito = true
+block_guest_mode = true
+block_delete_history = true
+block_dns_over_https = true
 block_browser_extensions = true
 browser_history_interval_secs = 120
 enforce_user_lockdown = false
@@ -152,8 +160,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.7.3/                 # Arsip rilis v0.7.3 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.7.3)
+│   ├── v0.7.4/                 # Arsip rilis v0.7.4 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.7.4)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)

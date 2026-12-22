@@ -148,11 +148,15 @@ fn set_hklm_dword(subkey: &str, value_name: &str, data: u32) -> Result<(), Strin
     set_reg_dword(HKEY_LOCAL_MACHINE, subkey, value_name, data)
 }
 
-/// Menerapkan kebijakan Enterprise Browser Policy pada Windows Registry (HKLM):
-/// - Chrome & Edge: DoH=off, Incognito/InPrivate disabled, Guest Mode disabled, Delete History disabled,
-///   serta ExtensionInstallBlocklist (`"1" = "*"`) jika `block_browser_extensions = true`.
-/// - Mozilla Firefox: DisablePrivateBrowsing=1, BlockAboutAddons=1, BlockAboutConfig=1,
-///   DNSOverHTTPS\Enabled=0, serta ExtensionSettings JSON blocked jika `block_browser_extensions = true`.
+/// Menerapkan (atau membersihkan secara simetris / Auto-Revert) kebijakan Enterprise Browser Policy pada Windows Registry (HKLM):
+/// - Jika `enforce_browser_policy = false`, seluruh value HKLM untuk Chrome, Edge, dan Firefox yang pernah ditulis daemon akan dihapus.
+/// - Jika `enforce_browser_policy = true`, setiap sub-kebijakan granular diterapkan secara simetris:
+///   - `block_incognito`: Chrome `IncognitoModeAvailability=1`, Edge `InPrivateModeAvailability=1`, Firefox `DisablePrivateBrowsing=1`
+///   - `block_guest_mode`: Chrome/Edge `BrowserGuestModeEnabled=0`
+///   - `block_delete_history`: Chrome/Edge `AllowDeletingBrowserHistory=0`
+///   - `block_dns_over_https`: Chrome/Edge `DnsOverHttpsMode="off"`, Firefox `DNSOverHTTPS\Enabled=0`
+///   - `block_browser_extensions`: Chrome/Edge `ExtensionInstallBlocklist\1="*"`, Firefox `ExtensionSettings=blocked` + `BlockAboutAddons=1`
+///   - Firefox `BlockAboutConfig=1` aktif selama `enforce_browser_policy = true`.
 pub fn enforce_enterprise_browser_policies(policy_cfg: &PolicyConfig) {
     let chrome_key = r"SOFTWARE\Policies\Google\Chrome";
     let chrome_ext_blocklist = r"SOFTWARE\Policies\Google\Chrome\ExtensionInstallBlocklist";
@@ -161,60 +165,105 @@ pub fn enforce_enterprise_browser_policies(policy_cfg: &PolicyConfig) {
     let firefox_key = r"SOFTWARE\Policies\Mozilla\Firefox";
     let firefox_doh_key = r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS";
 
-    let mut ops: Vec<(&str, Result<(), String>)> = vec![
-        // Google Chrome
-        (
-            "Chrome DnsOverHttpsMode=off",
-            set_hklm_string(chrome_key, "DnsOverHttpsMode", "off"),
-        ),
-        (
+    if !policy_cfg.enforce_browser_policy {
+        // Master switch nonaktif -> Auto-Revert seluruh Registry value HKLM milik Chrome, Edge & Firefox
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "DnsOverHttpsMode");
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "IncognitoModeAvailability");
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "BrowserGuestModeEnabled");
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "AllowDeletingBrowserHistory");
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_ext_blocklist, "1");
+
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "DnsOverHttpsMode");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "InPrivateModeAvailability");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "BrowserGuestModeEnabled");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "AllowDeletingBrowserHistory");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_ext_blocklist, "1");
+
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "DisablePrivateBrowsing");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "BlockAboutAddons");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "BlockAboutConfig");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "ExtensionSettings");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_doh_key, "Enabled");
+
+        info!(
+            "Enterprise Browser Policy nonaktif (enforce_browser_policy = false); seluruh Registry policy HKLM untuk Chrome, Edge & Firefox telah dibersihkan."
+        );
+        return;
+    }
+
+    let mut ops: Vec<(&str, Result<(), String>)> = Vec::new();
+
+    // 1. Incognito / InPrivate / Private Browsing
+    if policy_cfg.block_incognito {
+        ops.push((
             "Chrome IncognitoModeAvailability=1",
             set_hklm_dword(chrome_key, "IncognitoModeAvailability", 1),
-        ),
-        (
-            "Chrome BrowserGuestModeEnabled=0",
-            set_hklm_dword(chrome_key, "BrowserGuestModeEnabled", 0),
-        ),
-        (
-            "Chrome AllowDeletingBrowserHistory=0",
-            set_hklm_dword(chrome_key, "AllowDeletingBrowserHistory", 0),
-        ),
-        // Microsoft Edge
-        (
-            "Edge DnsOverHttpsMode=off",
-            set_hklm_string(edge_key, "DnsOverHttpsMode", "off"),
-        ),
-        (
+        ));
+        ops.push((
             "Edge InPrivateModeAvailability=1",
             set_hklm_dword(edge_key, "InPrivateModeAvailability", 1),
-        ),
-        (
-            "Edge BrowserGuestModeEnabled=0",
-            set_hklm_dword(edge_key, "BrowserGuestModeEnabled", 0),
-        ),
-        (
-            "Edge AllowDeletingBrowserHistory=0",
-            set_hklm_dword(edge_key, "AllowDeletingBrowserHistory", 0),
-        ),
-        // Mozilla Firefox
-        (
+        ));
+        ops.push((
             "Firefox DisablePrivateBrowsing=1",
             set_hklm_dword(firefox_key, "DisablePrivateBrowsing", 1),
-        ),
-        (
-            "Firefox BlockAboutAddons=1",
-            set_hklm_dword(firefox_key, "BlockAboutAddons", 1),
-        ),
-        (
-            "Firefox BlockAboutConfig=1",
-            set_hklm_dword(firefox_key, "BlockAboutConfig", 1),
-        ),
-        (
+        ));
+    } else {
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "IncognitoModeAvailability");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "InPrivateModeAvailability");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "DisablePrivateBrowsing");
+    }
+
+    // 2. Guest Mode (Chrome & Edge)
+    if policy_cfg.block_guest_mode {
+        ops.push((
+            "Chrome BrowserGuestModeEnabled=0",
+            set_hklm_dword(chrome_key, "BrowserGuestModeEnabled", 0),
+        ));
+        ops.push((
+            "Edge BrowserGuestModeEnabled=0",
+            set_hklm_dword(edge_key, "BrowserGuestModeEnabled", 0),
+        ));
+    } else {
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "BrowserGuestModeEnabled");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "BrowserGuestModeEnabled");
+    }
+
+    // 3. Delete Browser History (Chrome & Edge)
+    if policy_cfg.block_delete_history {
+        ops.push((
+            "Chrome AllowDeletingBrowserHistory=0",
+            set_hklm_dword(chrome_key, "AllowDeletingBrowserHistory", 0),
+        ));
+        ops.push((
+            "Edge AllowDeletingBrowserHistory=0",
+            set_hklm_dword(edge_key, "AllowDeletingBrowserHistory", 0),
+        ));
+    } else {
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "AllowDeletingBrowserHistory");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "AllowDeletingBrowserHistory");
+    }
+
+    // 4. DNS-over-HTTPS (Chrome, Edge & Firefox)
+    if policy_cfg.block_dns_over_https {
+        ops.push((
+            "Chrome DnsOverHttpsMode=off",
+            set_hklm_string(chrome_key, "DnsOverHttpsMode", "off"),
+        ));
+        ops.push((
+            "Edge DnsOverHttpsMode=off",
+            set_hklm_string(edge_key, "DnsOverHttpsMode", "off"),
+        ));
+        ops.push((
             "Firefox DNSOverHTTPS\\Enabled=0",
             set_hklm_dword(firefox_doh_key, "Enabled", 0),
-        ),
-    ];
+        ));
+    } else {
+        delete_reg_value(HKEY_LOCAL_MACHINE, chrome_key, "DnsOverHttpsMode");
+        delete_reg_value(HKEY_LOCAL_MACHINE, edge_key, "DnsOverHttpsMode");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_doh_key, "Enabled");
+    }
 
+    // 5. Browser Extensions (Chrome, Edge & Firefox)
     if policy_cfg.block_browser_extensions {
         ops.push((
             "Chrome ExtensionInstallBlocklist\\1=*",
@@ -232,11 +281,22 @@ pub fn enforce_enterprise_browser_policies(policy_cfg: &PolicyConfig) {
                 r#"{"*":{"installation_mode":"blocked"}}"#,
             ),
         ));
+        ops.push((
+            "Firefox BlockAboutAddons=1",
+            set_hklm_dword(firefox_key, "BlockAboutAddons", 1),
+        ));
     } else {
         delete_reg_value(HKEY_LOCAL_MACHINE, chrome_ext_blocklist, "1");
         delete_reg_value(HKEY_LOCAL_MACHINE, edge_ext_blocklist, "1");
         delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "ExtensionSettings");
+        delete_reg_value(HKEY_LOCAL_MACHINE, firefox_key, "BlockAboutAddons");
     }
+
+    // 6. Firefox about:config tetap diblokir selama master switch enforce_browser_policy aktif
+    ops.push((
+        "Firefox BlockAboutConfig=1",
+        set_hklm_dword(firefox_key, "BlockAboutConfig", 1),
+    ));
 
     let mut applied = 0usize;
     let mut failed = 0usize;
@@ -256,8 +316,13 @@ pub fn enforce_enterprise_browser_policies(policy_cfg: &PolicyConfig) {
 
     if applied > 0 && failed == 0 {
         info!(
-            "Enterprise Browser Policy aktif ({} kebijakan HKLM diterapkan untuk Chrome, Edge & Firefox; block_extensions={}).",
-            applied, policy_cfg.block_browser_extensions
+            "Enterprise Browser Policy aktif ({} kebijakan HKLM diterapkan; incognito={}, guest={}, history={}, doh={}, extensions={}).",
+            applied,
+            policy_cfg.block_incognito,
+            policy_cfg.block_guest_mode,
+            policy_cfg.block_delete_history,
+            policy_cfg.block_dns_over_https,
+            policy_cfg.block_browser_extensions
         );
     } else if applied > 0 {
         warn!(
@@ -380,7 +445,14 @@ pub fn init_user_lockdown(policy_cfg: &PolicyConfig) {
     if policy_cfg.enforce_user_lockdown {
         apply_lockdown_to_all_interactive_users(&policy_cfg.blocked_portable_exes);
     } else {
-        info!("Per-User OS/Portable Lockdown nonaktif (enforce_user_lockdown = false).");
+        let sids = enumerate_interactive_user_sids();
+        for sid in &sids {
+            clear_user_lockdown_for_sid(sid);
+        }
+        info!(
+            "Per-User OS/Portable Lockdown nonaktif (enforce_user_lockdown = false); HKU lockdown dibersihkan pada {} user interaktif.",
+            sids.len()
+        );
     }
 }
 

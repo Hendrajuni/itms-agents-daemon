@@ -177,10 +177,8 @@ pub async fn run_daemon_loops(
     let cfg = AgentConfig::load_or_default();
     info!("Konfigurasi berhasil dimuat. Target server: {}", cfg.server.url);
 
-    // Terapkan Enterprise Browser Policy (HKLM: Chrome, Edge, Firefox)
-    if cfg.policy.enforce_browser_policy {
-        browser_policy::enforce_enterprise_browser_policies(&cfg.policy);
-    }
+    // Terapkan atau bersihkan (Auto-Revert) Enterprise Browser Policy (HKLM: Chrome, Edge, Firefox)
+    browser_policy::enforce_enterprise_browser_policies(&cfg.policy);
 
     // Inisialisasi & terapkan Per-User OS/Portable Lockdown (HKU\<SID> non-SYSTEM) jika diaktifkan
     browser_policy::init_user_lockdown(&cfg.policy);
