@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.7.4-brightgreen.svg)](releases/v0.7.4/)
+[![Release Version](https://img.shields.io/badge/release-v0.8.0-brightgreen.svg)](releases/v0.8.0/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,6 +11,10 @@
 
 ## 🌟 Fitur Utama
 
+* **🔄 Windows Update Control (WUMT/Sledgehammer) & Offline Policy Persistence (v0.8.0):**
+  * Memperluas `[policy]` dengan 2 kontrol baru yang 100% *backward-compatible*: `windows_update_mode` (`"default"` | `"managed_manual"` | `"full_block"`) dan `block_driver_updates` (`false`/`true`).
+  * **Adopsi Sledgehammer / WUMT Mode + Auto-Revert Simetris (`src/windows_update_policy.rs`):** Mengelola Registry `WindowsUpdate` & `WindowsUpdate\AU` (`NoAutoUpdate`, `AUOptions`, `NoAutoRebootWithLoggedOnUsers`, `ExcludeWUDriversInQualityUpdate`), start type service `wuauserv` & `UsoSvc`, serta Scheduled Task `UpdateOrchestrator` secara idempoten saat startup maupun secara live tanpa restart.
+  * **Offline Policy Persistence (Atomic Write-Back):** Saat menerima `policy_config` baru dari server ITMS-Pro, daemon menerapkan kebijakan secara live sekaligus menyimpan section `[policy]` secara atomik ke `agent.toml` (`toml_edit` + temp file → rename) dengan preservasi 100% section lain agar kebijakan tetap bertahan saat PC reboot tanpa internet. Mode `local` (`policy_config: null`) tidak menimpa `agent.toml`.
 * **🛡️ Granular Browser Policy, Auto-Revert Registry & Live Policy Sync (v0.7.4):**
   * Memperluas `[policy]` di `agent.toml` dengan 4 kontrol granular yang 100% *backward-compatible* (default `true`): `block_incognito`, `block_guest_mode`, `block_delete_history`, dan `block_dns_over_https` (sinkron dengan **Tab 4: Policy** di `itms-agent-control v1.2.0`).
   * **Auto-Revert Registry Simetris:** Saat `enforce_browser_policy = false`, daemon otomatis membersihkan seluruh Registry value HKLM milik Chrome, Edge, dan Firefox; saat tiap sub-rule diset `false`, hanya value terkait yang dihapus. Demikian pula saat `enforce_user_lockdown = false`, `init_user_lockdown()` otomatis memanggil `clear_user_lockdown_for_sid()` untuk seluruh SID user interaktif.
@@ -88,7 +92,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.7.4/`](releases/v0.7.4/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.8.0/`](releases/v0.8.0/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -129,6 +133,8 @@ block_browser_extensions = true
 browser_history_interval_secs = 120
 enforce_user_lockdown = false
 blocked_portable_exes = ["powershell.exe", "powershell_ise.exe", "pwsh.exe", "opera.exe", "brave.exe", "tor.exe"]
+windows_update_mode = "default"
+block_driver_updates = false
 
 [updater]
 enabled = true
@@ -160,8 +166,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.7.4/                 # Arsip rilis v0.7.4 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.7.4)
+│   ├── v0.8.0/                 # Arsip rilis v0.8.0 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.8.0)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)
@@ -187,7 +193,8 @@ itms-agents-daemon/
 │   ├── traffic.rs              # Network traffic & DNS resolution aggregator
 │   ├── updater.rs              # Zero-Brick OTA Auto-Updater (SHA-256 + X-Agent-Arch + smoke test + atomic swap)
 │   ├── user_ipc.rs             # Dual Named Pipe server (\\.\pipe\ITMSAgentUser) untuk Tray App, Call IT & Quick Fix
-│   └── window_tracker.rs       # Foreground window title & user idle tracker
+│   ├── window_tracker.rs       # Foreground window title & user idle tracker
+│   └── windows_update_policy.rs # Windows Update Control (WUMT/Sledgehammer, Full Block & Auto-Revert Simetris)
 ├── Cargo.toml                  # Rust dependencies & LTO profile configuration
 └── README.md                   # Dokumentasi repositori
 ```

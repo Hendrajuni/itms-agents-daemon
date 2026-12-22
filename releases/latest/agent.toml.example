@@ -53,6 +53,10 @@ browser_history_interval_secs = 120
 enforce_user_lockdown = false
 # Daftar executable yang diblokir untuk user interaktif saat enforce_user_lockdown = true
 blocked_portable_exes = ["powershell.exe", "powershell_ise.exe", "pwsh.exe", "opera.exe", "brave.exe", "tor.exe"]
+# Kontrol Windows Update (Fase 8): "default" | "managed_manual" (WUMT/Sledgehammer) | "full_block"
+windows_update_mode = "default"
+# Blokir pembaruan driver otomatis melalui Windows Update (ExcludeWUDriversInQualityUpdate = 1)
+block_driver_updates = false
 
 [updater]
 # Aktifkan OTA Auto-Update otomatis via HTTPS port 443 (SHA-256 + Smoke Test + Atomic Swap)

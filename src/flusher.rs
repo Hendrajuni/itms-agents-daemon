@@ -1,6 +1,6 @@
 use crate::browser_policy;
 use crate::classifier::is_ignored_network_process_or_domain;
-use crate::config::{DeviceConfig, PolicyConfig, ServerConfig};
+use crate::config::{self, DeviceConfig, PolicyConfig, ServerConfig};
 use crate::hardening;
 use crate::hardware::{HardwareCollector, SystemMetrics};
 use crate::remote_support::{self, RustDeskServerConfig};
@@ -8,9 +8,11 @@ use crate::screenshot;
 use crate::software::{InstalledApp, SoftwareScanner};
 use crate::spec::{DeviceSpec, SpecCollector};
 use crate::storage::TelemetryStorage;
+use crate::windows_update_policy;
 use chrono::Utc;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -112,6 +114,8 @@ pub struct TelemetryFlusher {
     last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
     screenshot_capturing: Arc<AtomicBool>,
     server_connected: Arc<AtomicBool>,
+    active_policy: Arc<RwLock<PolicyConfig>>,
+    config_path: PathBuf,
 }
 
 impl TelemetryFlusher {
@@ -122,6 +126,8 @@ impl TelemetryFlusher {
         rustdesk_installing: Arc<AtomicBool>,
         last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
         server_connected: Arc<AtomicBool>,
+        initial_policy: PolicyConfig,
+        config_path: PathBuf,
     ) -> Self {
         let timeout = Duration::from_secs(server_cfg.request_timeout_secs);
         let client = reqwest::Client::builder()
@@ -140,6 +146,8 @@ impl TelemetryFlusher {
             last_rustdesk_config,
             screenshot_capturing: Arc::new(AtomicBool::new(false)),
             server_connected,
+            active_policy: Arc::new(RwLock::new(initial_policy.normalized())),
+            config_path,
         }
     }
 
@@ -308,14 +316,44 @@ impl TelemetryFlusher {
                 }
 
                 if let Some(ref p_cfg) = server_resp.policy_config {
-                    info!(
-                        "⚡ Menerima live policy_config dari server ITMS (enforce_browser_policy={}, block_incognito={}, enforce_user_lockdown={}). Menerapkan tanpa restart...",
-                        p_cfg.enforce_browser_policy,
-                        p_cfg.block_incognito,
-                        p_cfg.enforce_user_lockdown
-                    );
-                    browser_policy::enforce_enterprise_browser_policies(p_cfg);
-                    browser_policy::init_user_lockdown(p_cfg);
+                    let normalized_new = p_cfg.normalized();
+                    let policy_changed = self
+                        .active_policy
+                        .read()
+                        .map(|cur| *cur != normalized_new)
+                        .unwrap_or(true);
+
+                    if policy_changed {
+                        info!(
+                            "⚡ Menerima live policy_config baru dari server ITMS (enforce_browser_policy={}, block_incognito={}, enforce_user_lockdown={}, windows_update_mode={}, block_driver_updates={}). Menerapkan tanpa restart...",
+                            normalized_new.enforce_browser_policy,
+                            normalized_new.block_incognito,
+                            normalized_new.enforce_user_lockdown,
+                            normalized_new.windows_update_mode,
+                            normalized_new.block_driver_updates
+                        );
+                        browser_policy::enforce_enterprise_browser_policies(&normalized_new);
+                        browser_policy::init_user_lockdown(&normalized_new);
+                        windows_update_policy::enforce_windows_update_policy(&normalized_new);
+
+                        match config::persist_policy_to_toml(&self.config_path, &normalized_new) {
+                            Ok(()) => info!(
+                                "Offline Policy Persistence: section [policy] berhasil disimpan secara atomik ke {}.",
+                                self.config_path.display()
+                            ),
+                            Err(e) => warn!(
+                                "Gagal menyimpan Offline Policy Persistence ke {}: {}",
+                                self.config_path.display(),
+                                e
+                            ),
+                        }
+
+                        if let Ok(mut guard) = self.active_policy.write() {
+                            *guard = normalized_new;
+                        }
+                    } else {
+                        debug!("Live policy_config dari server identik dengan policy aktif saat ini; lewati apply & write-back.");
+                    }
                 }
 
                 if server_resp.command.as_deref() == Some("TRIGGER_FULL_SCAN") {
@@ -568,7 +606,9 @@ mod tests {
                 "enforce_browser_policy": true,
                 "block_incognito": false,
                 "block_delete_history": false,
-                "enforce_user_lockdown": true
+                "enforce_user_lockdown": true,
+                "windows_update_mode": "managed_manual",
+                "block_driver_updates": true
             }
         }"#;
         let parsed5: ServerPushResponse = serde_json::from_str(json_policy).unwrap();
@@ -580,6 +620,13 @@ mod tests {
         assert!(p_cfg.block_dns_over_https);
         assert!(p_cfg.block_browser_extensions);
         assert!(p_cfg.enforce_user_lockdown);
+        assert_eq!(p_cfg.windows_update_mode, "managed_manual");
+        assert!(p_cfg.block_driver_updates);
+
+        // Mode local: server mengirim policy_config: null -> None (tidak menimpa agent.toml)
+        let json_policy_null = r#"{"status": "success", "policy_config": null}"#;
+        let parsed6: ServerPushResponse = serde_json::from_str(json_policy_null).unwrap();
+        assert!(parsed6.policy_config.is_none());
     }
 
     #[test]

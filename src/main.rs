@@ -20,6 +20,7 @@ pub mod traffic;
 mod updater;
 mod user_ipc;
 mod window_tracker;
+mod windows_update_policy;
 
 use browser_history::BrowserHistoryScanner;
 use classifier::is_ignored_network_process_or_domain;
@@ -174,14 +175,21 @@ pub async fn run_daemon_loops(
     // Bersihkan sisa binary `.old` setelah OTA update sebelumnya (jika ada)
     updater::cleanup_old_binaries();
 
-    let cfg = AgentConfig::load_or_default();
-    info!("Konfigurasi berhasil dimuat. Target server: {}", cfg.server.url);
+    let (cfg, config_path) = AgentConfig::load_with_path();
+    info!(
+        "Konfigurasi berhasil dimuat ({}). Target server: {}",
+        config_path.display(),
+        cfg.server.url
+    );
 
     // Terapkan atau bersihkan (Auto-Revert) Enterprise Browser Policy (HKLM: Chrome, Edge, Firefox)
     browser_policy::enforce_enterprise_browser_policies(&cfg.policy);
 
     // Inisialisasi & terapkan Per-User OS/Portable Lockdown (HKU\<SID> non-SYSTEM) jika diaktifkan
     browser_policy::init_user_lockdown(&cfg.policy);
+
+    // Terapkan kebijakan Windows Update (WUMT/Sledgehammer / Full Block / Auto-Revert Simetris)
+    windows_update_policy::enforce_windows_update_policy(&cfg.policy);
 
     let storage = match TelemetryStorage::new(&cfg.storage.db_path, cfg.storage.max_db_size_mb) {
         Ok(s) => Arc::new(s),
@@ -390,6 +398,8 @@ pub async fn run_daemon_loops(
         rustdesk_installing.clone(),
         last_rustdesk_config.clone(),
         server_connected.clone(),
+        cfg.policy.clone(),
+        config_path,
     );
     let flusher_interval = Duration::from_secs(cfg.server.flusher_interval_secs);
     let stop_flusher = stop_signal.clone();
