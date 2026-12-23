@@ -329,6 +329,67 @@ pub fn enforce_windows_update_policy(policy_cfg: &PolicyConfig) {
     }
 }
 
+/// Alias publik untuk `enforce_windows_update_policy` (digunakan oleh `patch_scanner`
+/// untuk melakukan re-lock WUMT/Full Block setelah operasi scan/install selesai).
+pub fn apply_windows_update_policy(policy_cfg: &PolicyConfig) {
+    enforce_windows_update_policy(policy_cfg);
+}
+
+/// Memeriksa apakah service `wuauserv` saat ini dalam status `RUNNING`.
+pub fn is_wuauserv_running() -> bool {
+    match Command::new("sc.exe")
+        .args(["query", "wuauserv"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout.contains("RUNNING")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Membuka kunci sementara service `wuauserv` (set ke `demand` & start) agar Windows Update Agent
+/// (`Microsoft.Update.Session`) dapat melakukan scan/download/install secara terkontrol.
+/// Pemanggil WAJIB memanggil `apply_windows_update_policy` setelah selesai untuk melakukan re-lock.
+pub fn temporarily_unlock_wuauserv() {
+    info!("WUMT Temporary Unlock: mengaktifkan sementara service wuauserv (start=demand & start)...");
+    set_service_start_type("wuauserv", "demand");
+
+    match Command::new("sc.exe")
+        .args(["start", "wuauserv"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                debug!("Service wuauserv berhasil dijalankan sementara.");
+            } else {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                debug!(
+                    "sc start wuauserv selesai dengan exit {:?}: {} {}",
+                    out.status.code(),
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            }
+        }
+        Err(e) => {
+            warn!("Gagal menjalankan sc.exe start wuauserv: {}", e);
+        }
+    }
+
+    // Tunggu singkat hingga service bertransisi ke RUNNING (maks 5 detik)
+    for _ in 0..10 {
+        if is_wuauserv_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

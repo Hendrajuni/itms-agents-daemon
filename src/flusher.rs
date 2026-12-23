@@ -3,6 +3,7 @@ use crate::classifier::is_ignored_network_process_or_domain;
 use crate::config::{self, DeviceConfig, PolicyConfig, ServerConfig};
 use crate::hardening;
 use crate::hardware::{HardwareCollector, SystemMetrics};
+use crate::patch_scanner::{self, PatchCommand, PatchInventoryPayload};
 use crate::remote_support::{self, RustDeskServerConfig};
 use crate::screenshot;
 use crate::software::{InstalledApp, SoftwareScanner};
@@ -60,6 +61,8 @@ pub struct TelemetryPayload {
     pub rustdesk_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rustdesk_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch_inventory: Option<PatchInventoryPayload>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,6 +104,8 @@ pub struct ServerPushResponse {
     pub security_config: Option<SecurityConfigPayload>,
     #[serde(default)]
     pub policy_config: Option<PolicyConfig>,
+    #[serde(default)]
+    pub patch_command: Option<PatchCommand>,
 }
 
 pub struct TelemetryFlusher {
@@ -113,6 +118,7 @@ pub struct TelemetryFlusher {
     rustdesk_installing: Arc<AtomicBool>,
     last_rustdesk_config: Arc<RwLock<Option<RustDeskServerConfig>>>,
     screenshot_capturing: Arc<AtomicBool>,
+    patch_task_running: Arc<AtomicBool>,
     server_connected: Arc<AtomicBool>,
     active_policy: Arc<RwLock<PolicyConfig>>,
     config_path: PathBuf,
@@ -145,6 +151,7 @@ impl TelemetryFlusher {
             rustdesk_installing,
             last_rustdesk_config,
             screenshot_capturing: Arc::new(AtomicBool::new(false)),
+            patch_task_running: Arc::new(AtomicBool::new(false)),
             server_connected,
             active_policy: Arc::new(RwLock::new(initial_policy.normalized())),
             config_path,
@@ -246,6 +253,7 @@ impl TelemetryFlusher {
         };
 
         let rd_status = remote_support::collect_rustdesk_status();
+        let metrics_for_patch = metrics.clone();
 
         let payload = TelemetryPayload {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -262,6 +270,7 @@ impl TelemetryFlusher {
             browser_visits,
             rustdesk_id: rd_status.rustdesk_id,
             rustdesk_status: Some(rd_status.rustdesk_status),
+            patch_inventory: None,
         };
 
         let mut headers = HeaderMap::new();
@@ -361,6 +370,17 @@ impl TelemetryFlusher {
                     self.force_full_sync.store(true, Ordering::SeqCst);
                 }
 
+                if let Some(patch_cmd) = server_resp.patch_command {
+                    self.dispatch_patch_command(
+                        patch_cmd,
+                        identity.machine_uuid.clone(),
+                        effective_hostname.to_string(),
+                        effective_mac.to_string(),
+                        effective_ip.to_string(),
+                        metrics_for_patch.clone(),
+                    );
+                }
+
                 if let Some(ref rd_cfg) = server_resp.rustdesk_config {
                     if let Ok(mut guard) = self.last_rustdesk_config.write() {
                         *guard = Some(rd_cfg.clone());
@@ -449,6 +469,148 @@ impl TelemetryFlusher {
             error!("Server menolak pengiriman telemetri (HTTP {}): {}", status, body);
             Err(format!("HTTP Error {}: {}", status, body).into())
         }
+    }
+
+    /// Menjalankan perintah Patch Management (`SCAN_PATCHES` / `INSTALL_PATCHES`) di background task
+    /// dengan guard anti-concurrent agar tidak memblokir loop heartbeat utama, lalu segera mengirim
+    /// hasil `patch_inventory` ke `/network/api/telemetry/push/`.
+    fn dispatch_patch_command(
+        &self,
+        patch_cmd: PatchCommand,
+        machine_uuid: String,
+        hostname: String,
+        mac_address: String,
+        ip_address: String,
+        metrics: SystemMetrics,
+    ) {
+        let action_upper = patch_cmd.action.trim().to_ascii_uppercase();
+        if action_upper != "SCAN_PATCHES" && action_upper != "INSTALL_PATCHES" {
+            warn!(
+                "Menerima patch_command dengan action tidak dikenali '{}'; diabaikan.",
+                patch_cmd.action
+            );
+            return;
+        }
+
+        if self
+            .patch_task_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            info!(
+                "Perintah {} diabaikan karena operasi Patch Management sebelumnya masih berjalan.",
+                action_upper
+            );
+            return;
+        }
+
+        info!(
+            "⚡ Menerima perintah patch_command '{}' dari server ITMS! Menjalankan di background...",
+            action_upper
+        );
+
+        struct FlagResetGuard(Arc<AtomicBool>);
+        impl Drop for FlagResetGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let running_flag = self.patch_task_running.clone();
+        let policy_snapshot = self
+            .active_policy
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        let client = self.client.clone();
+        let server_cfg = self.server_cfg.clone();
+        let server_connected = self.server_connected.clone();
+
+        tokio::spawn(async move {
+            let _reset_guard = FlagResetGuard(running_flag);
+
+            let inventory_res = tokio::task::spawn_blocking(move || {
+                if action_upper == "SCAN_PATCHES" {
+                    patch_scanner::scan_patches(&policy_snapshot, patch_cmd.include_drivers)
+                } else {
+                    patch_scanner::install_patches(&policy_snapshot, &patch_cmd.update_uids)
+                }
+            })
+            .await;
+
+            let inventory = match inventory_res {
+                Ok(inv) => inv,
+                Err(e) => {
+                    error!("Background task Patch Management gagal join: {}", e);
+                    PatchInventoryPayload {
+                        os_family: "windows".to_string(),
+                        reboot_required: false,
+                        command_status: format!("Patch task failed: {}", e),
+                        pending: Vec::new(),
+                        installed: Vec::new(),
+                    }
+                }
+            };
+
+            let rd_status = remote_support::collect_rustdesk_status();
+            let payload = TelemetryPayload {
+                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                machine_uuid: machine_uuid.clone(),
+                hostname,
+                mac_address,
+                ip_address,
+                timestamp: Utc::now().to_rfc3339(),
+                is_full_inventory: false,
+                metrics,
+                device_spec: None,
+                installed_apps: None,
+                activities: Vec::new(),
+                browser_visits: Vec::new(),
+                rustdesk_id: rd_status.rustdesk_id,
+                rustdesk_status: Some(rd_status.rustdesk_status),
+                patch_inventory: Some(inventory),
+            };
+
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if let Ok(key_val) = HeaderValue::from_str(&server_cfg.agent_key) {
+                headers.insert("X-ITMS-Agent-Key", key_val);
+            }
+            if let Ok(uuid_val) = HeaderValue::from_str(&machine_uuid) {
+                headers.insert("X-Machine-UUID", uuid_val);
+            }
+
+            info!(
+                "Mengirim hasil patch_inventory ke {}...",
+                server_cfg.url
+            );
+            match client
+                .post(&server_cfg.url)
+                .headers(headers)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(res) if res.status().is_success() => {
+                    server_connected.store(true, Ordering::Relaxed);
+                    info!(
+                        "Patch Inventory SUKSES terkirim ke server ITMS (HTTP {}).",
+                        res.status().as_u16()
+                    );
+                }
+                Ok(res) => {
+                    let status = res.status();
+                    let body = res.text().await.unwrap_or_default();
+                    warn!(
+                        "Server menolak pengiriman patch_inventory (HTTP {}): {}",
+                        status, body
+                    );
+                }
+                Err(e) => {
+                    warn!("Gagal mengirim patch_inventory ke server ITMS: {}", e);
+                }
+            }
+        });
     }
 
     /// Melakukan push batch event log dari SQLite lokal ke ITMS endpoint `/network/api/logs/ingest/`
@@ -627,6 +789,91 @@ mod tests {
         let json_policy_null = r#"{"status": "success", "policy_config": null}"#;
         let parsed6: ServerPushResponse = serde_json::from_str(json_policy_null).unwrap();
         assert!(parsed6.policy_config.is_none());
+        assert!(parsed6.patch_command.is_none());
+
+        // Fase 9: SCAN_PATCHES
+        let json_patch_scan = r#"{
+            "status": "success",
+            "patch_command": {
+                "action": "SCAN_PATCHES",
+                "include_drivers": true
+            }
+        }"#;
+        let parsed7: ServerPushResponse = serde_json::from_str(json_patch_scan).unwrap();
+        let cmd7 = parsed7.patch_command.expect("patch_command SCAN_PATCHES harus ter-parse");
+        assert_eq!(cmd7.action, "SCAN_PATCHES");
+        assert!(cmd7.include_drivers);
+        assert!(cmd7.update_uids.is_empty());
+
+        // Fase 9: INSTALL_PATCHES
+        let json_patch_install = r#"{
+            "status": "success",
+            "patch_command": {
+                "action": "INSTALL_PATCHES",
+                "update_uids": ["guid-1", "guid-2"]
+            }
+        }"#;
+        let parsed8: ServerPushResponse = serde_json::from_str(json_patch_install).unwrap();
+        let cmd8 = parsed8.patch_command.expect("patch_command INSTALL_PATCHES harus ter-parse");
+        assert_eq!(cmd8.action, "INSTALL_PATCHES");
+        assert!(!cmd8.include_drivers);
+        assert_eq!(cmd8.update_uids, vec!["guid-1".to_string(), "guid-2".to_string()]);
+    }
+
+    #[test]
+    fn test_telemetry_payload_patch_inventory_serialization() {
+        let base_metrics = SystemMetrics {
+            cpu_usage_pct: 12.5,
+            memory_used_mb: 4096,
+            uptime_seconds: 3600,
+        };
+
+        // Tanpa patch_inventory -> field tidak muncul di JSON (skip_serializing_if)
+        let payload_without = TelemetryPayload {
+            agent_version: "0.9.0".to_string(),
+            machine_uuid: "4C4C4544-004B-4D10-8043-B2C04F323533".to_string(),
+            hostname: "PC-TEST".to_string(),
+            mac_address: "AA:BB:CC:DD:EE:FF".to_string(),
+            ip_address: "192.168.1.50".to_string(),
+            timestamp: "2026-12-23T08:00:00Z".to_string(),
+            is_full_inventory: false,
+            metrics: base_metrics.clone(),
+            device_spec: None,
+            installed_apps: None,
+            activities: Vec::new(),
+            browser_visits: Vec::new(),
+            rustdesk_id: None,
+            rustdesk_status: None,
+            patch_inventory: None,
+        };
+        let json_without = serde_json::to_string(&payload_without).unwrap();
+        assert!(!json_without.contains("patch_inventory"));
+
+        // Dengan patch_inventory -> field hadir sesuai kontrak Fase 9
+        let payload_with = TelemetryPayload {
+            patch_inventory: Some(PatchInventoryPayload {
+                os_family: "windows".to_string(),
+                reboot_required: false,
+                command_status: "Scan succeeded: 1 pending, 0 installed".to_string(),
+                pending: vec![patch_scanner::PendingPatchItem {
+                    update_uid: "wua-update-id-guid".to_string(),
+                    kb_article: "KB5066791".to_string(),
+                    title: "2025-10 Cumulative Update".to_string(),
+                    category: "Security Updates".to_string(),
+                    severity: "critical".to_string(),
+                    size_bytes: 432013312,
+                    release_date: "2026-02-17".to_string(),
+                    is_driver: false,
+                    reboot_required: true,
+                }],
+                installed: Vec::new(),
+            }),
+            ..payload_without
+        };
+        let val = serde_json::to_value(&payload_with).unwrap();
+        assert_eq!(val["patch_inventory"]["os_family"], "windows");
+        assert_eq!(val["patch_inventory"]["pending"][0]["kb_article"], "KB5066791");
+        assert_eq!(val["patch_inventory"]["pending"][0]["severity"], "critical");
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod hardening;
 mod hardware;
 mod logging;
 mod net_etw;
+mod patch_scanner;
 mod remote_support;
 mod screenshot;
 mod service;
