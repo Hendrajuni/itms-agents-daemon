@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](https://www.rust-lang.org/)
 [![Target Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86-blue.svg)](https://microsoft.com/windows)
-[![Release Version](https://img.shields.io/badge/release-v0.9.0-brightgreen.svg)](releases/v0.9.0/)
+[![Release Version](https://img.shields.io/badge/release-v0.9.1-brightgreen.svg)](releases/v0.9.1/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **ITMS Endpoint Agent Daemon** adalah background service Windows mandiri (*standalone single executable*) berbasis **Rust** yang dirancang untuk mengumpulkan telemetri aktivitas aplikasi, riwayat kunjungan situs web asli (*Real Web History*), volume trafik data jaringan riil, pengawasan Windows Event Log keamanan & crash sistem, spesifikasi perangkat keras, audit inventaris software, orkestrasi **Remote Support (RustDesk)** (discovery, auto-config, hingga *controlled silent install*), serta **Enterprise Tamper Protection (Anti-Stop, SDDL Lock, Watchdog Self-Healing & Admin Control GUI)** secara 100% presisi (*ground truth*), dan mendukung **OTA Auto-Update** otomatis via HTTPS port 443 ke server pusat **ITMS-Pro** (Django).
@@ -11,10 +11,10 @@
 
 ## 🌟 Fitur Utama
 
-* **🩹 Patch Management Engine (Native WUA + Sinergi WUMT & Zero Forced Reboot) (v0.9.0):**
+* **🩹 Patch Management Engine (Native WUA + Sinergi WUMT & Zero Forced Reboot) (v0.9.0 – v0.9.1):**
   * **Native Windows Update Agent (`src/patch_scanner.rs`):** Menggunakan COM bawaan Windows (`Microsoft.Update.Session` & `Microsoft.Update.SystemInfo`) **tanpa modul PowerShell pihak ketiga** untuk memindai pending updates (`IsInstalled=0 and IsHidden=0`, dengan opsi `include_drivers`), riwayat terinstal (`QueryHistory` `ResultCode == 2` + fallback `Get-HotFix`), serta status `reboot_required`.
   * **Kontrak Two-Way JSON (`patch_command` ↔ `patch_inventory`):** Mendukung perintah jarak jauh `SCAN_PATCHES` dan instalasi selektif `INSTALL_PATCHES` (`update_uids`) di background task non-blocking dengan guard anti-concurrent, lalu langsung mengirim hasil `patch_inventory` ke `POST /network/api/telemetry/push/`.
-  * **Sinergi Mode WUMT, Guardrail `full_block` & Zero Forced Reboot:** Menolak aman `INSTALL_PATCHES` saat perangkat berada dalam mode `full_block` (`"Blocked: device is in Full Block freeze mode"`); membuka sementara `wuauserv` pada mode `managed_manual` lalu **wajib re-lock** via RAII Drop Guard setelah selesai (sukses/gagal); dan memasang update terpilih dengan `IsForced = false` tanpa pernah memaksa reboot endpoint.
+  * **Sinergi Mode WUMT, Guardrail `full_block` & Zero Forced Reboot (diperkuat di v0.9.1):** Menolak aman `INSTALL_PATCHES` saat perangkat berada dalam mode `full_block` (`"Blocked: device is in Full Block freeze mode"`); membuka sementara `wuauserv`, `BITS`, dan `UsoSvc` ke `Manual` (`demand` via `sc.exe` + fallback PowerShell `Set-Service`/`Start-Service`) dengan polling kesiapan `wuauserv` hingga `RUNNING` (maks 10 detik) sebelum WUA dipanggil, lalu **wajib re-lock** via RAII Drop Guard setelah selesai (sukses/gagal); dan memasang update terpilih dengan `IsForced = false` tanpa pernah memaksa reboot endpoint.
 * **🔄 Windows Update Control (WUMT/Sledgehammer) & Offline Policy Persistence (v0.8.0):**
   * Memperluas `[policy]` dengan 2 kontrol baru yang 100% *backward-compatible*: `windows_update_mode` (`"default"` | `"managed_manual"` | `"full_block"`) dan `block_driver_updates` (`false`/`true`).
   * **Adopsi Sledgehammer / WUMT Mode + Auto-Revert Simetris (`src/windows_update_policy.rs`):** Mengelola Registry `WindowsUpdate` & `WindowsUpdate\AU` (`NoAutoUpdate`, `AUOptions`, `NoAutoRebootWithLoggedOnUsers`, `ExcludeWUDriversInQualityUpdate`), start type service `wuauserv` & `UsoSvc`, serta Scheduled Task `UpdateOrchestrator` secara idempoten saat startup maupun secara live tanpa restart.
@@ -96,7 +96,7 @@
 ## 🚀 Panduan Instalasi Cepat
 
 ### 1. Unduh Berkas Rilis
-Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.9.0/`](releases/v0.9.0/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
+Unduh paket rilis terbaru di tab [**Releases**](https://github.com/Hendrajuni/itms-agents-daemon/releases/latest) atau gunakan folder [`releases/v0.9.1/`](releases/v0.9.1/) / [`releases/latest/`](releases/latest/) (tersedia bundel **`windows-x64`** dan **`windows-x86`**).
 
 ### 2. Konfigurasi `agent.toml`
 Salin template `agent.toml.example` menjadi `agent.toml` pada folder instalasi atau ke `%PROGRAMDATA%\ITMS\agent.toml`:
@@ -170,8 +170,8 @@ Tekan `Ctrl + C` untuk keluar secara aman.
 itms-agents-daemon/
 ├── config/                     # Template konfigurasi agent (agent.toml.example)
 ├── releases/                   # Bundel rilis binary & script instalasi
-│   ├── v0.9.0/                 # Arsip rilis v0.9.0 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
-│   └── latest/                 # Salinan rilis terbaru (v0.9.0)
+│   ├── v0.9.1/                 # Arsip rilis v0.9.1 (x64 & x86 ZIP user tanpa GUI + admin-tools/itms-agent-control.exe)
+│   └── latest/                 # Salinan rilis terbaru (v0.9.1)
 ├── src/                        # Kode sumber Rust
 │   ├── bin/
 │   │   └── itms-agent-control.rs # Standalone Portable Admin Control GUI (eframe/egui, UAC Admin)

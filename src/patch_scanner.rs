@@ -84,9 +84,9 @@ impl WuaUnlockGuard {
             WindowsUpdateMode::ManagedManual | WindowsUpdateMode::FullBlock
         );
 
-        if must_relock || !windows_update_policy::is_wuauserv_running() {
-            windows_update_policy::temporarily_unlock_wuauserv();
-        }
+        // Selalu pastikan wuauserv, BITS, dan UsoSvc berstatus Manual (demand)
+        // serta wuauserv & BITS aktif (Running, maks tunggu 10 detik) sebelum WUA Search/Install.
+        let _ = windows_update_policy::temporary_unlock_for_patch();
 
         Self {
             policy: policy.clone(),
